@@ -180,6 +180,45 @@ export async function runGitCommand(
   };
 }
 
+// `git ls-remote <url> main` matches every ref that ends in `/main`, for
+// example `refs/heads/someone/main`, in name order. Take the exact ref: the
+// branch first, then the tag (its peeled commit for an annotated tag), then a
+// full ref name. Only when none of these is present, fall back to the first.
+export function pickLsRemoteRevision(
+  output: string,
+  target: string,
+): string | null {
+  const refs = new Map<string, string>();
+  const lines = output
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  for (const line of lines) {
+    const [sha, name] = line.split('\t');
+    if (sha && name && !refs.has(name.trim())) {
+      refs.set(name.trim(), sha.trim());
+    }
+  }
+  const preferred = [
+    target,
+    `refs/heads/${target}`,
+    `refs/tags/${target}^{}`,
+    `refs/tags/${target}`,
+  ];
+  // A full ref name (`refs/...`) or HEAD must match itself first.
+  const order =
+    target === 'HEAD' || target.startsWith('refs/')
+      ? preferred
+      : preferred.slice(1).concat(target);
+  for (const name of order) {
+    const sha = refs.get(name);
+    if (sha) {
+      return sha;
+    }
+  }
+  return lines[0]?.split('\t')[0]?.trim() || null;
+}
+
 export async function resolveGitRevision(
   locator: string,
   ref?: string | null,
@@ -192,7 +231,8 @@ export async function resolveGitRevision(
 
   if (await isLocalGitRepository(locator)) {
     const repo = simpleGit(locator);
-    const revision = await repo.revparse([ref ?? 'HEAD']);
+    // `^{commit}`: an annotated tag names a tag object, not its commit.
+    const revision = await repo.revparse([`${ref ?? 'HEAD'}^{commit}`]);
     return revision.trim();
   }
 
@@ -200,17 +240,17 @@ export async function resolveGitRevision(
   const transportLocator = await toGitTransportLocator(locator);
   assertSafeGitArgument(transportLocator, 'locator');
   const target = ref ?? 'HEAD';
+  // `<tag>^{}` makes ls-remote print the commit of an annotated tag too.
+  const patterns =
+    target === 'HEAD' ? [target] : [target, `${target}^{}`];
   const output = await runGitCommand(
-    ['ls-remote', '--', transportLocator, target],
+    ['ls-remote', '--', transportLocator, ...patterns],
     {
       env,
       captureStdout: true,
     },
   );
-  const firstLine = output.stdout
-    .split('\n')
-    .find((line) => line.trim().length > 0);
-  const revision = firstLine?.split('\t')[0]?.trim();
+  const revision = pickLsRemoteRevision(output.stdout, target);
   if (!revision) {
     throw new AgentPmError(`Could not resolve remote revision for ${locator}`);
   }
@@ -377,6 +417,20 @@ async function ensureSparsePathsPresent(
   try {
     await repo.raw(['sparse-checkout', 'add', ...missing]);
   } catch {
+    await repo.raw(['sparse-checkout', 'disable']);
+  }
+}
+
+/**
+ * Turns a sparse release into a full checkout in place. Files only get added,
+ * so links of other installs into this release stay valid.
+ */
+export async function disableSparseCheckout(releasePath: string): Promise<void> {
+  const repo = simpleGit(releasePath);
+  const sparse = (
+    await repo.raw(['config', '--get', 'core.sparseCheckout']).catch(() => '')
+  ).trim();
+  if (sparse === 'true') {
     await repo.raw(['sparse-checkout', 'disable']);
   }
 }

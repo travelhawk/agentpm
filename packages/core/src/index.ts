@@ -8,3 +8,7 @@ export * from './registry-client.js';
 // matched), so rendering them directly double-counts skills.
 export { listInstallableEntries } from '@agentpm/adapters';
 export { sourceLabel } from './source-dedupe.js';
+export {
+  installEntryKind,
+  isPluginInstallRecord,
+} from './marketplace-plugins.js';

@@ -5,6 +5,7 @@ import { Command } from 'commander';
 
 import {
   AgentPmService,
+  installEntryKind,
   listInstallableEntries,
   publishSkillToRegistry,
   registryLogin,
@@ -702,8 +703,15 @@ function printSourceEntries(
 
   console.log('');
   for (const entry of result.entries) {
+    // A marketplace can list plugins from other repositories; name that
+    // repository so the user sees where the files come from.
+    const location =
+      entry.repo !== result.sourceLocator && !entry.archive
+        ? `${entry.repo}${entry.path && entry.path !== '.' ? ` ${entry.path}` : ''}`
+        : (entry.path ?? entry.repo);
+    const kind = entry.kind && entry.kind !== 'skill' ? `${entry.kind} ` : '';
     console.log(
-      `  ${symbols.success} ${style.bold(entry.name)} ${style.gray('|')} ${(entry.adapter ?? 'unknown').padEnd(7)} ${entry.path ?? entry.repo}`,
+      `  ${symbols.success} ${style.bold(entry.name)} ${style.gray('|')} ${(entry.adapter ?? 'unknown').padEnd(7)} ${style.cyan(kind)}${location}`,
     );
   }
   console.log('');
@@ -774,10 +782,14 @@ function installOrigin(install: InstallRecordView): string {
   return install.contentLocator;
 }
 
+type EntryKindView = ReturnType<typeof installEntryKind>;
+const ENTRY_KINDS: EntryKindView[] = ['skill', 'agent', 'subagent', 'plugin'];
+
 function summarizeInstalls(
   installs: InstallRecordView[],
 ): Array<{
   name: string;
+  kind: EntryKindView;
   scope: string;
   scopeRoot: string;
   storedPath: string;
@@ -789,6 +801,7 @@ function summarizeInstalls(
     string,
     {
       name: string;
+      kind: EntryKindView;
       scope: string;
       scopeRoot: string;
       storedPath: string;
@@ -800,14 +813,17 @@ function summarizeInstalls(
 
   for (const install of installs) {
     const storedPath = install.linkTarget || install.targetPath;
+    const kind = installEntryKind(install);
     const key = [
       install.name,
+      kind,
       install.scope,
       install.scopeRoot,
       storedPath,
     ].join('::');
     const existing = grouped.get(key) ?? {
       name: install.name,
+      kind,
       scope: install.scope,
       scopeRoot: install.scopeRoot,
       storedPath,
@@ -823,6 +839,7 @@ function summarizeInstalls(
   return [...grouped.values()]
     .map((entry) => ({
       name: entry.name,
+      kind: entry.kind,
       scope: entry.scope,
       scopeRoot: entry.scopeRoot,
       storedPath: entry.storedPath,
@@ -2016,11 +2033,20 @@ addExamples(
   ],
 );
 
-program.command('list').option('--json', 'Print machine-readable JSON').action(async (flags: { json?: boolean }) => {
+program
+  .command('list')
+  .option('--kind <kind>', 'Show one kind only: skill, agent, subagent, or plugin')
+  .option('--json', 'Print machine-readable JSON')
+  .action(async (flags: { json?: boolean; kind?: string }) => {
+  if (flags.kind && !(ENTRY_KINDS as string[]).includes(flags.kind)) {
+    throw new Error('--kind must be skill, agent, subagent, or plugin.');
+  }
   const installs = await withService((service) =>
     Promise.resolve(service.listInstalls()),
   );
-  const summaries = summarizeInstalls(installs);
+  const summaries = summarizeInstalls(installs).filter(
+    (install) => !flags.kind || install.kind === flags.kind,
+  );
   if (flags.json) {
     printSuccessJson('list', { installs: summaries });
     return;
@@ -2036,8 +2062,9 @@ program.command('list').option('--json', 'Print machine-readable JSON').action(a
       install.scope === 'global'
         ? 'global'
         : `${install.scope} ${install.scopeRoot}`;
+    const kind = install.kind === 'skill' ? '' : `${style.cyan(install.kind)}  `;
     console.log(
-      `${install.name}  ${style.gray(where)}  from ${install.origin}  ${style.gray(`(${install.adapters.join(', ')})`)}`,
+      `${install.name}  ${kind}${style.gray(where)}  from ${install.origin}  ${style.gray(`(${install.adapters.join(', ')})`)}`,
     );
   }
 });
@@ -2597,6 +2624,8 @@ valid as that agent's native marketplace. Enable it with (exact command printed
 after install):
 - claude plugin marketplace add <scope>/.agentpm/plugins/claude && claude plugin install <name>@agentpm[-<folder>]
 - codex plugin marketplace add <scope>/.agentpm/plugins/codex && codex plugin add <name>@agentpm[-<folder>]
+Marketplace entries that point at another git repo (github, url, git-subdir)
+are indexed too; install clones that repo. List plugins: agentpm list --kind plugin
 
 ## Team contract
 - agentpm init --json     # write agentpm.yaml describing required skills

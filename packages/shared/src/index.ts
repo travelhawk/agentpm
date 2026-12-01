@@ -126,6 +126,25 @@ export interface InspectionReport {
   trust: InspectionTrust;
   warnings: string[];
   layoutSignature: string;
+  /**
+   * Plugins that a marketplace manifest in this repository lists from another
+   * git repository (`github`, `url`, `git-subdir` sources). They are not part
+   * of this checkout, so they are not in `groups`.
+   */
+  remotePlugins?: RemotePluginReference[] | undefined;
+}
+
+export interface RemotePluginReference {
+  name: string;
+  adapter: AdapterId;
+  /** Git locator of the repository that holds the plugin. */
+  locator: string;
+  ref: string | null;
+  /** Plugin folder inside that repository, `.` for the root. */
+  path: string;
+  description: string | null;
+  /** Marketplace source type, e.g. `github`, `url`, `git-subdir`. */
+  sourceType: string;
 }
 
 export interface InstallMapping {

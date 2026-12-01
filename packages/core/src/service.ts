@@ -50,6 +50,7 @@ import {
   DEFAULT_DISCOVERY_PATHS,
   cleanupTemporaryRelease,
   createTemporaryGitRelease,
+  disableSparseCheckout,
   inferContentKind,
   isLocalGitRepository,
   materializeGitRelease,
@@ -152,6 +153,12 @@ import {
   selectEntriesForTargets,
 } from './install-targets.js';
 import { canPrompt } from './prompt-guard.js';
+import {
+  catalogEntriesFromRemotePlugins,
+  isMarketplacePluginEntry,
+  isPluginInstallRecord,
+  marketplacePluginEntry,
+} from './marketplace-plugins.js';
 
 export type {
   RemoveSourceOptions,
@@ -264,6 +271,10 @@ export interface SourceSkillEntry {
   archive?: boolean | undefined;
   version?: string | null | undefined;
   kind?: EntryKind | null | undefined;
+  /** Git ref the entry asks for, for example a marketplace plugin's `ref`. */
+  ref?: string | null | undefined;
+  /** A plugin a marketplace lists from another repository. */
+  marketplacePlugin?: boolean | undefined;
   sourceId: string | null;
   sourceDisplayName: string;
 }
@@ -478,6 +489,9 @@ export class AgentPmService {
           adapter: entry.adapterHint,
           description: entry.description,
           repo: entry.repo,
+          kind: this.catalogEntryKind(entry),
+          ref: entry.ref,
+          marketplacePlugin: isMarketplacePluginEntry(entry),
           sourceId: source.id,
           sourceDisplayName: source.displayName,
         }));
@@ -551,6 +565,9 @@ export class AgentPmService {
           adapter: entry.adapterHint,
           description: entry.description,
           repo: entry.repo,
+          kind: this.catalogEntryKind(entry),
+          ref: entry.ref,
+          marketplacePlugin: isMarketplacePluginEntry(entry),
           sourceId: null,
           sourceDisplayName: displayName,
         }));
@@ -863,7 +880,9 @@ export class AgentPmService {
     const installs: InstallRecord[] = [];
 
     for (const selection of selections) {
-      this.reportStatus(`Installing selected skill ${selection.entry.name}...`);
+      this.reportStatus(
+        `Installing ${this.catalogEntryKind(selection.entry) ?? 'entry'} ${selection.entry.name}...`,
+      );
       const prepared = await this.prepareContentForEntry(
         selection.entry,
         selection.source,
@@ -899,7 +918,24 @@ export class AgentPmService {
           selector,
           selection.entry.name,
         );
-        if (candidates.length === 0 && targets.length > 0) {
+        if (isMarketplacePluginEntry(selection.entry)) {
+          // A marketplace names one folder in the plugin repository. Use
+          // exactly that folder, not some other entry with the same name.
+          const pluginEntry =
+            detectedEntries.find(
+              (entry) =>
+                entry.kind === 'plugin' &&
+                entry.relativePath === (selection.entry.path ?? '.') &&
+                entry.adapter === selection.entry.adapterHint,
+            ) ??
+            (await marketplacePluginEntry(selection.entry, prepared.repoRoot));
+          candidates =
+            pluginEntry &&
+            (!options.kind || options.kind === 'plugin') &&
+            (targets.length === 0 || targets.includes(pluginEntry.adapter))
+              ? [{ ...pluginEntry, name: selection.entry.name }]
+              : [];
+        } else if (candidates.length === 0 && targets.length > 0) {
           // The skill sits in another layout (for example plain `skills/`).
           // A skill can still be installed for every requested agent.
           detectedEntries = byKind.filter((entry) => entry.kind === 'skill');
@@ -936,6 +972,16 @@ export class AgentPmService {
           options,
         );
 
+        // A temporary checkout is deleted when this install finishes, so a
+        // link into it would point at nothing.
+        if (prepared.contentKind === 'git' && prepared.cacheKey === null) {
+          throw new AgentPmError(
+            `Nothing was installed for "${selection.entry.name}": AgentPM could only make a temporary copy of ${prepared.contentLocator}, ` +
+              'because its cached checkout is partial and other installs use it. ' +
+              `Remove the other installs from that repository, then install again.`,
+          );
+        }
+
         // A skill is linked into the native folder of every requested agent.
         // All links point at the same checkout, so one update refreshes them.
         for (const adapterId of installAdaptersFor(detectedEntry, targets)) {
@@ -961,6 +1007,8 @@ export class AgentPmService {
           // The adapter is part of the identity so the same skill/plugin name can
           // be installed for two agents (e.g. codex and claude) from one source
           // without the second install overwriting the first record.
+          // Plugins also carry their kind, so a skill and a plugin of the same
+          // name from one source keep separate records.
           const installId = makeId(
             'inst',
             selection.source.id,
@@ -968,6 +1016,7 @@ export class AgentPmService {
             scope,
             scopeRoot,
             mapping.adapter,
+            ...(detectedEntry.kind === 'plugin' ? ['plugin'] : []),
           );
           const savedInstall = this.db.saveInstall({
             id: installId,
@@ -994,6 +1043,9 @@ export class AgentPmService {
             metadata: {
               sourceLocator: selection.source.locator,
               sourceKind: selection.source.kind,
+              ...(isMarketplacePluginEntry(selection.entry)
+                ? { marketplacePlugin: true }
+                : {}),
               ...(prepared.archive
                 ? { archive: true, archiveVersion: prepared.archive.version }
                 : {}),
@@ -1158,8 +1210,10 @@ export class AgentPmService {
     const installs = this.filterInstallsByName(options.names);
     const previews: UpdatePreview[] = [];
 
-    for (const install of installs) {
-      const source = this.db.getSource(install.sourceId);
+    for (const listed of installs) {
+      const source = this.db.getSource(listed.sourceId);
+      const marketplaceMove = this.marketplaceRefChange(listed);
+      const install = marketplaceMove?.install ?? listed;
       if (install.metadata.archive === true) {
         previews.push(await this.previewArchiveInstallUpdate(install, source));
         continue;
@@ -1198,7 +1252,22 @@ export class AgentPmService {
       );
       try {
         const adapter = getAdapter(install.adapter);
-        const updateResult = adapter.update(install, prepared.report);
+        let updateResult = adapter.update(install, prepared.report);
+        // A marketplace plugin folder may carry no plugin manifest, so
+        // detection does not see it. The folder itself is what counts.
+        if (
+          install.metadata.marketplacePlugin === true &&
+          updateResult.risk === 'breaking' &&
+          (await pathExists(
+            path.join(prepared.repoRoot, install.sourceRelativePath),
+          ))
+        ) {
+          updateResult = {
+            risk: 'safe',
+            nextRelativePath: install.sourceRelativePath,
+            warnings: [],
+          };
+        }
         const nextLinkTarget = updateResult.nextRelativePath
           ? path.join(prepared.repoRoot, updateResult.nextRelativePath)
           : null;
@@ -1225,6 +1294,13 @@ export class AgentPmService {
         });
       } finally {
         await prepared.cleanup?.();
+      }
+    }
+
+    for (const preview of previews) {
+      const moved = this.marketplaceRefChange(preview.install);
+      if (moved?.warning) {
+        preview.warnings.push(moved.warning);
       }
     }
 
@@ -3815,7 +3891,7 @@ export class AgentPmService {
     locator: string,
     report: InspectionReport,
   ): CatalogEntryRecord[] {
-    return listInstallableEntries(report).map((entry) => ({
+    const local = listInstallableEntries(report).map((entry) => ({
       // Include adapter and kind so a plugin carrying both a Claude and a Codex
       // manifest (same name and path, different agent) produces two distinct
       // catalog rows instead of colliding on the primary key.
@@ -3839,6 +3915,8 @@ export class AgentPmService {
       createdAt: nowIso(),
       updatedAt: nowIso(),
     }));
+    // Plugins a marketplace lists from other repositories.
+    return [...local, ...catalogEntriesFromRemotePlugins(sourceId, report)];
   }
 
   private catalogEntryKind(entry: CatalogEntryRecord): EntryKind | null {
@@ -4409,22 +4487,32 @@ export class AgentPmService {
             entry.name,
             entry.repo,
             entry.path ?? '',
+            entry.adapter ?? '',
+            entry.kind ?? '',
           ),
           sourceId: transientId,
           name: entry.name,
           description: entry.description,
           repo: entry.repo,
-          ref: null,
+          ref: entry.ref ?? null,
           path: entry.path,
           adapterHint: entry.adapter,
-          tags: entry.adapter ? [entry.adapter] : [],
+          tags: [
+            ...(entry.adapter ? [entry.adapter] : []),
+            ...(entry.kind ? [entry.kind] : []),
+          ],
           metadata: entry.archive
             ? {
                 archive: true,
                 archiveVersion: entry.version ?? null,
                 archiveKind: entry.kind ?? null,
               }
-            : {},
+            : {
+                ...(entry.kind ? { kind: entry.kind } : {}),
+                ...(entry.marketplacePlugin
+                  ? { marketplacePlugin: true }
+                  : {}),
+              },
           createdAt: nowIso(),
           updatedAt: nowIso(),
         }) satisfies CatalogEntryRecord,
@@ -4445,6 +4533,11 @@ export class AgentPmService {
       revision?: string | null | undefined;
       sparsePaths: string[];
       requireFullCheckout?: boolean | undefined;
+      /**
+       * Never fall back to a temporary checkout: the caller links into the
+       * result, and a temporary checkout is deleted right after the install.
+       */
+      keepInCache?: boolean | undefined;
     },
   ): Promise<PreparedContent> {
     const requestedRef = options.revision ?? options.ref ?? null;
@@ -4463,7 +4556,13 @@ export class AgentPmService {
     const requireFullCheckout = Boolean(options.requireFullCheckout);
     const hasFullCheckout = existingCache?.metadata.fullCheckout === true;
 
-    if (requireFullCheckout && existingCache && !hasFullCheckout) {
+    const keepInCache = Boolean(options.keepInCache);
+    if (
+      requireFullCheckout &&
+      existingCache &&
+      !hasFullCheckout &&
+      !keepInCache
+    ) {
       if (installCount > 0) {
         const release = await createTemporaryGitRelease(
           locator,
@@ -4508,9 +4607,14 @@ export class AgentPmService {
       revision: options.revision ?? null,
       env: this.env,
     });
+    if (requireFullCheckout && keepInCache) {
+      // The release may be a sparse checkout that other installs link into.
+      // Widen it in place instead of making a temporary copy.
+      await disableSparseCheckout(release.releasePath);
+    }
     let report = await inspectRepository(release.releasePath, locator, 'git');
 
-    if (!requireFullCheckout && sparsePaths.length > 0) {
+    if (!requireFullCheckout && sparsePaths.length > 0 && !keepInCache) {
       const detectedEntries = listInstallableEntries(report);
       if (detectedEntries.length === 0) {
         if (installCount > 0) {
@@ -4941,6 +5045,20 @@ export class AgentPmService {
       overrides.revision ?? overrides.ref ?? entry.ref ?? null;
     const contentKind = await this.resolveContentKind(contentLocator);
 
+    // A marketplace names the plugin folder, so check out exactly that folder
+    // and keep it in the cache: install links into it.
+    if (isMarketplacePluginEntry(entry) && contentKind === 'git') {
+      const pluginPath = entry.path ?? '.';
+      return this.prepareGitContent(contentLocator, {
+        sourceId: source.id,
+        ref: requestedRef,
+        revision: overrides.revision ?? null,
+        sparsePaths: pluginPath === '.' ? [] : [pluginPath],
+        requireFullCheckout: pluginPath === '.',
+        keepInCache: true,
+      });
+    }
+
     if (contentKind === 'local') {
       return {
         report: await inspectRepository(
@@ -5047,7 +5165,11 @@ export class AgentPmService {
     const release = await materializeGitRelease({
       locator: install.contentLocator,
       basePath: cacheBasePath,
-      sparsePaths: normalizeSparsePaths([install.sourceRelativePath]),
+      // A plugin at the repository root needs the whole checkout.
+      sparsePaths:
+        install.sourceRelativePath === '.'
+          ? []
+          : normalizeSparsePaths([install.sourceRelativePath]),
       ref: install.contentRef,
       revision,
       env: this.env,
@@ -5251,14 +5373,47 @@ export class AgentPmService {
     return install;
   }
 
+  // A marketplace plugin follows the `ref` its marketplace names now, so a new
+  // version tag in the marketplace reaches `update`. The catalog row is only as
+  // fresh as the last `agentpm refresh`. When the marketplace moved the plugin
+  // to another repository or folder, nothing is switched; a warning says so.
+  private marketplaceRefChange(
+    install: InstallRecord,
+  ): { install?: InstallRecord; warning?: string } | null {
+    // `catalogEntryId` is cleared when the source is re-indexed.
+    if (install.metadata.marketplacePlugin !== true) {
+      return null;
+    }
+    // The row id holds the repository and folder, so a moved plugin has a new
+    // id; look it up by name and agent as well.
+    const rows = this.db.listCatalogEntriesBySource(install.sourceId);
+    const entry =
+      rows.find((candidate) => candidate.id === install.catalogEntryId) ??
+      rows.find(
+        (candidate) =>
+          isMarketplacePluginEntry(candidate) &&
+          candidate.name === install.name &&
+          candidate.adapterHint === install.adapter,
+      );
+    if (!entry) {
+      return null;
+    }
+    if (
+      this.resolveContentLocator(entry.repo) !== install.contentLocator ||
+      (entry.path ?? '.') !== install.sourceRelativePath
+    ) {
+      return {
+        warning: `The marketplace now lists "${install.name}" from ${entry.repo} ${entry.path ?? '.'}. Install it again to switch.`,
+      };
+    }
+    if ((entry.ref ?? null) === (install.contentRef ?? null)) {
+      return null;
+    }
+    return { install: { ...install, contentRef: entry.ref ?? null } };
+  }
+
   private isPluginInstall(install: InstallRecord): boolean {
-    const pluginRoot = path.resolve(
-      install.scopeRoot,
-      nativePluginRoot(install.adapter),
-    );
-    return path
-      .resolve(install.targetPath)
-      .startsWith(pluginRoot + path.sep);
+    return isPluginInstallRecord(install);
   }
 
   // Keeps a managed plugin marketplace in sync with the plugin directories
