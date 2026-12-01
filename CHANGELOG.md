@@ -14,7 +14,17 @@ This repo uses a simple release workflow:
 
 - The public skills.sh bridge (`agentpm skills search/install/update`) is now **off by default**. AgentPM focuses on private, team, and company skills, and public skills are a supply-chain risk. Set `AGENTPM_ENABLE_SKILLS_SH=1` to turn it on. `skills list` and `skills remove` keep working so existing installs can be cleaned up. Use `npx skills add` or another skill manager for public skills.
 
+### Added
+
+- Plugins that a marketplace lists from another git repository (`github`, `url`, `git-subdir` sources) are now indexed and installable, for example the plugins in `anthropics/claude-code`. `agentpm update` follows the plugin repository on the marketplace `ref`, and moves to a new `ref` after `agentpm refresh`. Local paths, `file://` (unless `AGENTPM_ALLOW_FILE_PLUGIN_SOURCES=1`) and addresses with `..` are refused. `npm` sources and `sha` pins are reported, not used. See `docs/plugin-guide.md`.
+- `agentpm list` shows the kind of each install, and `agentpm list --kind <skill|agent|subagent|plugin>` filters by it. `agentpm source skills` shows the kind and, for a remote plugin, its repository.
+
 ### Fixed
+
+- An install no longer reports success while its link points into a temporary checkout that is deleted right after. AgentPM now stops with an error instead. Marketplace plugins always keep their files in the cache.
+- A plugin and a skill with the same name from one source now keep separate install records.
+- An annotated tag as `ref` now resolves to its commit, so an install pinned to such a tag no longer shows an update right after install.
+- An install with a branch `ref` (for example `main`) could use the wrong commit when the remote also had a branch ending in the same name, such as `someone/main`. AgentPM now takes the exact branch or tag. Before, `agentpm update` could also switch the files to that other branch and then report false local edits.
 
 - `agentpm adopt` of a skill installed from a source no longer fails when the home or temp folder sits behind a link (macOS `/var`, a Windows short name). AgentPM did not recognize its own cache link there and refused to replace it. This was the cause of the failing macOS and Windows CI runs.
 - A skill installed from a source and then edited no longer loses its edits on `agentpm update`. The update warns, names `agentpm adopt <name>`, and skips the skill unless you confirm in a terminal (`--yes` does not answer).

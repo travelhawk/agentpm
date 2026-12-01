@@ -24,6 +24,20 @@ import {
   type SourceKind,
 } from '@agentpm/shared';
 
+import {
+  detectRemoteMarketplacePlugins,
+  remoteSourceOptionsFromEnv,
+} from './remote-plugins.js';
+
+export {
+  detectRemoteMarketplacePlugins,
+  normalizeRemotePluginPath,
+  parseMarketplaceRemoteSource,
+  remoteSourceOptionsFromEnv,
+  type ParsedRemoteSource,
+  type RemoteSourceOptions,
+} from './remote-plugins.js';
+
 export interface SkillAdapter {
   id: AdapterId;
   detect(rootPath: string): Promise<DetectedGroup[]>;
@@ -685,7 +699,24 @@ export async function inspectRepository(
           'Install scripts detected. AgentPM does not execute them automatically.',
         ]
       : [];
-  if (groups.length === 0) {
+  const localPluginNames = new Set(
+    groups
+      .filter((group) => group.kind === 'plugin')
+      .flatMap((group) => group.entries)
+      .map((entry) => `${entry.adapter}:${entry.name}`),
+  );
+  const remote = await detectRemoteMarketplacePlugins(
+    repoPath,
+    PLUGIN_MARKERS.map((marker) => ({
+      adapter: marker.adapter,
+      files: marker.marketplaceFiles,
+    })),
+    localPluginNames,
+    remoteSourceOptionsFromEnv(),
+  );
+  warnings.push(...remote.warnings);
+
+  if (groups.length === 0 && remote.plugins.length === 0) {
     warnings.push('No supported native skill or agent layout was detected.');
   }
 
@@ -696,10 +727,13 @@ export async function inspectRepository(
     groups,
     scripts,
     compatibleAdapters: [],
-    installable: groups.some((group) => group.entries.length > 0),
+    installable:
+      groups.some((group) => group.entries.length > 0) ||
+      remote.plugins.length > 0,
     trust: calculateTrust(locator, sourceKind, scripts),
     warnings,
     layoutSignature: buildLayoutSignature(groups, scripts),
+    ...(remote.plugins.length > 0 ? { remotePlugins: remote.plugins } : {}),
   };
 
   report.compatibleAdapters = ADAPTERS.map((adapter) =>
