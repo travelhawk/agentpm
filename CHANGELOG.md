@@ -10,6 +10,8 @@ This repo uses a simple release workflow:
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-02
+
 ### Changed
 
 - The public skills.sh bridge (`agentpm skills search/install/update`) is now **off by default**. AgentPM focuses on private, team, and company skills, and public skills are a supply-chain risk. Set `AGENTPM_ENABLE_SKILLS_SH=1` to turn it on. `skills list` and `skills remove` keep working so existing installs can be cleaned up. Use `npx skills add` or another skill manager for public skills.
