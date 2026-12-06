@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { nativeSkillRoot } from '@agentpm/adapters';
 import { copyTreeVerbatim, ensureDir, realpathOrNull } from '@agentpm/fs';
-import { nowIso, type AdapterId, type InstallRecord } from '@agentpm/shared';
+import { AgentPmError, nowIso, type AdapterId, type InstallRecord } from '@agentpm/shared';
 
 const ADAPTERS: AdapterId[] = ['codex', 'claude', 'generic'];
 
@@ -24,7 +24,19 @@ export async function readOriginLinks(homeDir: string): Promise<string[]> {
       throw error;
     },
   );
-  return JSON.parse(raw) as string[];
+  let links: unknown;
+  try {
+    links = JSON.parse(raw);
+  } catch {
+    links = null;
+  }
+  // Never read a broken file as empty: that would drop the protection.
+  if (!Array.isArray(links) || !links.every((l) => typeof l === 'string')) {
+    throw new AgentPmError(
+      `${originsFile(homeDir)} is not a JSON list of paths. Fix or delete it, then run the command again.`,
+    );
+  }
+  return links;
 }
 
 export async function recordOriginLink(
@@ -128,7 +140,18 @@ export async function findLibraryUsers(
       }
     }
   }
-  for (const linkPath of originLinks) {
+  // Older `adopt` runs stored no origin. `<root>/skills` is the usual layout of
+  // a skills repository, so look there as well.
+  const repoLinks: string[] = [];
+  for (const root of roots) {
+    const skillsDir = path.join(root, 'skills');
+    if ((await realpathOrNull(skillsDir)) === path.dirname(realFolder)) {
+      continue; // the library itself
+    }
+    const names = await fs.readdir(skillsDir).catch(() => []);
+    repoLinks.push(...names.map((name) => path.join(skillsDir, name)));
+  }
+  for (const linkPath of [...originLinks, ...repoLinks]) {
     const stats = await fs.lstat(linkPath).catch(() => null);
     if (
       stats?.isSymbolicLink() &&

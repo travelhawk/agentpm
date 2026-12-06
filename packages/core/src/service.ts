@@ -5409,6 +5409,8 @@ export class AgentPmService {
     options: RemoveInstallOptions,
     otherScopeRoots: string[] = [],
   ): Promise<RemovedInstall> {
+    // Fails on a broken origins file before anything is changed.
+    await readOriginLinks(this.paths.homeDir);
     await removeManagedLink(install.targetPath);
     this.db.removeInstall(install.id);
 
