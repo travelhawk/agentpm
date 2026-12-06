@@ -33,6 +33,14 @@ import {
   signatureMetadata,
 } from './install-edits.js';
 import {
+  backupAndDeleteLibraryFolder,
+  findLibraryUsers,
+  libraryFolderOf,
+  listLibraryFolders,
+  readOriginLinks,
+  recordOriginLink,
+} from './library-cleanup.js';
+import {
   computeTreeSignature,
   copyTreeVerbatim,
   diffTrees,
@@ -80,6 +88,8 @@ import {
   type DoctorFixAction,
   type DoctorFixResult,
   type DoctorIssue,
+  type LibraryRemoval,
+  type RemovedInstall,
   type EntryKind,
   type InstallRecord,
   type InstallScope,
@@ -640,7 +650,13 @@ export class AgentPmService {
 
     for (const install of dependents) {
       if (action === 'remove') {
-        result.removedInstalls.push(await this.removeInstallRecord(install, {}));
+        result.removedInstalls.push(
+          await this.removeInstallRecord(
+            install,
+            {},
+            dependents.map((dependent) => dependent.scopeRoot),
+          ),
+        );
       } else {
         result.keptInstalls.push(
           this.db.saveInstall(detachInstallFromSource(install, source, nowIso())),
@@ -835,7 +851,7 @@ export class AgentPmService {
   async removeProviderSkill(
     identifier: string,
     options: RemoveInstallOptions = {},
-  ): Promise<InstallRecord> {
+  ): Promise<RemovedInstall> {
     await this.initialize();
     const install = await this.resolveProviderInstall(identifier, options);
     return this.removeInstallRecord(install, options);
@@ -1499,7 +1515,7 @@ export class AgentPmService {
   async removeInstall(
     name: string | undefined,
     options: RemoveInstallOptions = {},
-  ): Promise<InstallRecord> {
+  ): Promise<RemovedInstall> {
     await this.initialize();
     if (!name) {
       const install = await pickInstallToRemove(
@@ -2826,6 +2842,13 @@ export class AgentPmService {
       // otherwise, so one collision cannot abort the whole fan-out.
       const existing = await fs.lstat(targetPath).catch(() => null);
       if (existing && !existing.isSymbolicLink()) {
+        const real = await realpathOrNull(targetPath);
+        if (real && real === (await realpathOrNull(params.libraryPath))) {
+          params.warnings.push(
+            `Skipped ${adapter}: ${targetRelativePath} already is the library copy, reached through a linked folder.`,
+          );
+          continue;
+        }
         let replace = false;
         if (!params.yes && canPrompt(this.prompts, 'confirm')) {
           replace = await this.prompts.confirm(
@@ -3095,6 +3118,20 @@ export class AgentPmService {
     }
 
     const libraryPath = path.join(this.paths.skillsLibraryDir, name);
+    await readOriginLinks(this.paths.homeDir);
+    // A real folder reached through a linked parent can be the library copy
+    // itself. Replacing it with a link would delete the only copy.
+    const originReal = await realpathOrNull(contentPath);
+    if (
+      !(await fs.lstat(contentPath)).isSymbolicLink() &&
+      path.resolve(contentPath) !== path.resolve(libraryPath) &&
+      originReal !== null &&
+      originReal === (await realpathOrNull(libraryPath))
+    ) {
+      throw new AgentPmError(
+        `"${contentPath}" already is the library copy, reached through a linked folder. Nothing to adopt.`,
+      );
+    }
     const resolvedContentPath = path.resolve(contentPath);
     const resolvedLibraryPath = path.resolve(libraryPath);
     const libraryRelativePath = path.relative(
@@ -3192,6 +3229,11 @@ export class AgentPmService {
     if (!originIsLink && !originIsLibraryEntry) {
       await fs.rm(contentPath, { recursive: true, force: true });
       await ensureManagedLink(contentPath, libraryPath);
+    }
+    // The link left at the original folder may have no install record (for
+    // example `<repo>/skills/<name>`), so its path is always remembered.
+    if (!originIsLibraryEntry) {
+      await recordOriginLink(this.paths.homeDir, contentPath);
     }
 
     const source = this.ensureSource(
@@ -3642,6 +3684,19 @@ export class AgentPmService {
       }
     }
 
+    for (const folder of await listLibraryFolders(this.paths.skillsLibraryDir)) {
+      if ((await this.libraryUsers(folder)).length === 0) {
+        issues.push({
+          severity: 'warning',
+          code: 'library-orphan',
+          path: folder,
+          message: `No install uses this skill library folder: ${folder}`,
+          remedy:
+            'Run `agentpm doctor --fix` to back it up and delete it, or `agentpm adopt` it to use it again.',
+        });
+      }
+    }
+
     return issues;
   }
 
@@ -3668,6 +3723,15 @@ export class AgentPmService {
             issue.code === 'install-in-cache'
               ? `Removing install linked inside the cache: ${install.name} (${install.targetPath})`
               : `Removing stale install record: ${install.name} (${install.targetPath})`,
+        });
+        continue;
+      }
+
+      if (issue.code === 'library-orphan' && issue.path) {
+        actions.push({
+          code: 'remove-library-folder',
+          path: issue.path,
+          description: `Backing up and deleting unused library folder: ${issue.path}`,
         });
         continue;
       }
@@ -3749,6 +3813,21 @@ export class AgentPmService {
         }
         this.db.removeInstall(install.id);
         results.push({ action, applied: true });
+      } else if (action.code === 'remove-library-folder') {
+        // Checked again: it may be in use by now.
+        const folder = await libraryFolderOf(
+          this.paths.skillsLibraryDir,
+          action.path,
+        );
+        const removal =
+          folder === path.resolve(action.path)
+            ? await this.removeUnusedLibraryFolder(folder)
+            : null;
+        results.push(
+          removal?.backupPath
+            ? { action, applied: true, backupPath: removal.backupPath }
+            : { action, applied: false },
+        );
       } else if (action.code === 'merge-duplicate-source') {
         const duplicate = this.db.getSource(action.sourceId);
         const keep = this.db.getSource(action.keepSourceId);
@@ -5349,7 +5428,10 @@ export class AgentPmService {
   private async removeInstallRecord(
     install: InstallRecord,
     options: RemoveInstallOptions,
-  ): Promise<InstallRecord> {
+    otherScopeRoots: string[] = [],
+  ): Promise<RemovedInstall> {
+    // Fails on a broken origins file before anything is changed.
+    await readOriginLinks(this.paths.homeDir);
     await removeManagedLink(install.targetPath);
     this.db.removeInstall(install.id);
 
@@ -5370,7 +5452,43 @@ export class AgentPmService {
       await this.syncPluginMarketplace(install.scopeRoot, install.adapter);
     }
 
-    return install;
+    // The record is gone, so its workspace has to be named for the link scan.
+    const library = await this.removeUnusedLibraryFolder(install.linkTarget, [
+      install.scopeRoot,
+      ...otherScopeRoots,
+    ]);
+    return library ? { ...install, library } : install;
+  }
+
+  private async libraryUsers(
+    folder: string,
+    scopeRoots: string[] = [],
+  ): Promise<string[]> {
+    return findLibraryUsers(
+      folder,
+      this.db.listInstalls(),
+      [os.homedir(), this.cwd, ...scopeRoots],
+      await readOriginLinks(this.paths.homeDir),
+    );
+  }
+
+  private async removeUnusedLibraryFolder(
+    linkTarget: string,
+    scopeRoots: string[] = [],
+  ): Promise<LibraryRemoval | null> {
+    const folder = await libraryFolderOf(this.paths.skillsLibraryDir, linkTarget);
+    if (!folder) {
+      return null;
+    }
+    const usedBy = await this.libraryUsers(folder, scopeRoots);
+    if (usedBy.length > 0) {
+      return { path: folder, deleted: false, usedBy };
+    }
+    const backupPath = await backupAndDeleteLibraryFolder(
+      folder,
+      path.join(this.paths.homeDir, 'backups'),
+    );
+    return { path: folder, deleted: true, backupPath };
   }
 
   // A marketplace plugin follows the `ref` its marketplace names now, so a new

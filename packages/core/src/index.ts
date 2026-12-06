@@ -1,4 +1,5 @@
 export * from './service.js';
+export type { LibraryRemoval, RemovedInstall } from '@agentpm/shared';
 export * from './provider-bridge.js';
 export * from './registry-client.js';
 
