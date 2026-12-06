@@ -15,6 +15,7 @@ import {
   type InstallOptions,
   type ProviderInstalledSkillRecord,
   type ProviderSkillSearchResult,
+  type RemovedInstall,
   type RemoveSourceResult,
   type UpdateOptions,
 } from '@agentpm/core';
@@ -623,6 +624,23 @@ function printCacheCleanResult(
     console.log(`    ${style.gray('-')} ${removedPath}`);
   }
   console.log('');
+}
+
+function printLibraryRemoval(library: RemovedInstall['library']): void {
+  if (!library) {
+    return;
+  }
+  if (library.deleted) {
+    console.log(`  ${symbols.bullet} Deleted library folder ${library.path}`);
+    console.log(`  ${symbols.bullet} Backup: ${library.backupPath}`);
+    return;
+  }
+  console.log(
+    `  ${symbols.bullet} Kept library folder ${library.path}. Still used by:`,
+  );
+  for (const user of library.usedBy ?? []) {
+    console.log(`    ${style.gray('-')} ${user}`);
+  }
 }
 
 function printDoctorFixes(
@@ -1322,8 +1340,17 @@ addExamples(
         const removedNames = [
           ...new Set(result.removedInstalls.map((i) => i.name)),
         ];
+        // The last install of a skill carries the final state of its folder.
+        const libraries = [
+          ...new Map(
+            result.removedInstalls.flatMap((install) =>
+              install.library ? [[install.library.path, install.library]] : [],
+            ),
+          ).values(),
+        ];
         if (flags.json) {
           printSuccessJson('source.remove', {
+            libraries,
             source: sourceToken ?? result.source.id,
             removed: result.removed,
             keptInstalls: keptNames,
@@ -1332,6 +1359,7 @@ addExamples(
           return;
         }
         printSourceRemoval(result.source, result.removed, keptNames, removedNames);
+        libraries.forEach(printLibraryRemoval);
       },
     ),
   [
@@ -1761,6 +1789,9 @@ program
 
 program
   .command('remove')
+  .description(
+    'Remove an install. The last install of a skill library skill also deletes its library folder, after a backup.',
+  )
   .argument('[name]', 'Installed name. Omit to choose from a list.')
   .option('--purge', 'Also purge unused cache data')
   .option('--target <agent>', 'Remove one target agent (codex, claude, generic)')
@@ -1793,8 +1824,10 @@ program
       return;
     }
     console.log(
-      `\n${symbols.success} ${style.bold('Removed')} ${style.green(removed.name)}\n`,
+      `\n${symbols.success} ${style.bold('Removed')} ${style.green(removed.name)}`,
     );
+    printLibraryRemoval(removed.library);
+    console.log('');
   });
 
 const cacheCmd = addExamples(
@@ -2135,10 +2168,13 @@ addExamples(
           return;
         }
 
-        // Errors, plus the one warning doctor can fix: duplicate sources.
+        // Errors, plus the warnings doctor can fix: duplicate sources and
+        // unused library folders.
         const fixable = issues.filter(
           (issue) =>
-            issue.severity === 'error' || issue.code === 'source-duplicate',
+            issue.severity === 'error' ||
+            issue.code === 'source-duplicate' ||
+            issue.code === 'library-orphan',
         );
         if (fixable.length === 0) {
           if (flags.json) {
@@ -2255,6 +2291,9 @@ addExamples(
         for (const result of results) {
           if (result.applied) {
             console.log(`${symbols.success} ${result.action.description}`);
+            if (result.backupPath) {
+              console.log(`  ${symbols.bullet} Backup: ${result.backupPath}`);
+            }
           }
         }
         console.log('');

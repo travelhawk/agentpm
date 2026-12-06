@@ -498,6 +498,18 @@ export interface AdoptResult {
   warnings: string[];
 }
 
+/** What happened to the skill library folder of a removed install. */
+export interface LibraryRemoval {
+  path: string;
+  deleted: boolean;
+  /** Set when the folder was deleted. */
+  backupPath?: string;
+  /** Set when the folder was kept: who still uses it. */
+  usedBy?: string[];
+}
+
+export type RemovedInstall = InstallRecord & { library?: LibraryRemoval };
+
 export interface DoctorIssue {
   severity: DoctorSeverity;
   code: string;
@@ -581,6 +593,11 @@ export type DoctorFixAction =
       description: string;
     }
   | {
+      code: 'remove-library-folder';
+      path: string;
+      description: string;
+    }
+  | {
       code: 'merge-duplicate-source';
       sourceId: string;
       keepSourceId: string;
@@ -590,6 +607,7 @@ export type DoctorFixAction =
 export interface DoctorFixResult {
   action: DoctorFixAction;
   applied: boolean;
+  backupPath?: string;
 }
 
 export function nowIso(): string {

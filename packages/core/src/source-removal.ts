@@ -1,5 +1,6 @@
 import type {
   InstallRecord,
+  RemovedInstall,
   SelectOption,
   SourceRecord,
 } from '@agentpm/shared';
@@ -18,7 +19,7 @@ export interface RemoveSourceResult {
   /** False when the user cancelled at the prompt; nothing was changed. */
   removed: boolean;
   keptInstalls: InstallRecord[];
-  removedInstalls: InstallRecord[];
+  removedInstalls: RemovedInstall[];
 }
 
 const MAX_LISTED_NAMES = 5;

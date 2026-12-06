@@ -10,6 +10,10 @@ This repo uses a simple release workflow:
 
 ## [Unreleased]
 
+### Fixed
+
+- `agentpm remove` no longer leaves the skill library folder behind. Removing the last install of a library skill backs the folder up to `~/.agentpm/backups/` and deletes it. While another install still uses it, the folder stays and the output lists the users. `agentpm doctor` reports folders that are already orphaned, and `agentpm doctor --fix` removes them after a backup.
+
 ## [0.12.0] - 2026-12-02
 
 ### Changed

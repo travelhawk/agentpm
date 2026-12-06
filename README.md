@@ -253,6 +253,10 @@ agentpm pull --from my-skills
 agentpm adopt .claude/skills/my-existing-skill --target codex,generic
 ```
 
+`agentpm remove` deletes the library folder when you remove its last install. It first copies the folder to `~/.agentpm/backups/` and prints that path. While another agent, scope or workspace uses the skill, the folder stays and the output lists who uses it. Only folders inside the library are deleted. Local sources and push targets are not changed.
+
+`agentpm doctor` reports library folders that no install uses. `agentpm doctor --fix` backs them up and deletes them.
+
 ## Automation and JSON Output
 
 For scripts, CI, and local tooling, prefer `--json`:
