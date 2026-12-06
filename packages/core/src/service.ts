@@ -2842,6 +2842,13 @@ export class AgentPmService {
       // otherwise, so one collision cannot abort the whole fan-out.
       const existing = await fs.lstat(targetPath).catch(() => null);
       if (existing && !existing.isSymbolicLink()) {
+        const real = await realpathOrNull(targetPath);
+        if (real && real === (await realpathOrNull(params.libraryPath))) {
+          params.warnings.push(
+            `Skipped ${adapter}: ${targetRelativePath} already is the library copy, reached through a linked folder.`,
+          );
+          continue;
+        }
         let replace = false;
         if (!params.yes && canPrompt(this.prompts, 'confirm')) {
           replace = await this.prompts.confirm(
@@ -3111,6 +3118,20 @@ export class AgentPmService {
     }
 
     const libraryPath = path.join(this.paths.skillsLibraryDir, name);
+    await readOriginLinks(this.paths.homeDir);
+    // A real folder reached through a linked parent can be the library copy
+    // itself. Replacing it with a link would delete the only copy.
+    const originReal = await realpathOrNull(contentPath);
+    if (
+      !(await fs.lstat(contentPath)).isSymbolicLink() &&
+      path.resolve(contentPath) !== path.resolve(libraryPath) &&
+      originReal !== null &&
+      originReal === (await realpathOrNull(libraryPath))
+    ) {
+      throw new AgentPmError(
+        `"${contentPath}" already is the library copy, reached through a linked folder. Nothing to adopt.`,
+      );
+    }
     const resolvedContentPath = path.resolve(contentPath);
     const resolvedLibraryPath = path.resolve(libraryPath);
     const libraryRelativePath = path.relative(

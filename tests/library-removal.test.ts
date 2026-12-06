@@ -228,4 +228,43 @@ describe('removing library skills', () => {
       service.close();
     }
   });
+
+  test('a broken origins file stops remove before anything changes', async () => {
+    const { project, home, service, library } = await setup(['claude']);
+    try {
+      await fs.writeFile(path.join(home, 'library-origins.json'), '{');
+      await expect(service.removeInstall('my-skill')).rejects.toThrow(
+        'library-origins.json',
+      );
+      expect(service.listInstalls()).toHaveLength(1);
+      expect(await exists(library)).toBe(true);
+      expect(
+        await exists(path.join(project, '.claude', 'skills', 'my-skill')),
+      ).toBe(true);
+    } finally {
+      service.close();
+    }
+  });
+
+  test('adopt through a folder linked to the library deletes nothing', async () => {
+    const project = await makeTempDir('agentpm-rm-project-');
+    const home = await makeTempDir('agentpm-rm-home-');
+    const skill = path.join(home, 'skills', 'used', 'SKILL.md');
+    await writeFile(skill, '# used\n');
+    await fs.mkdir(path.join(project, '.claude'), { recursive: true });
+    const linked = path.join(project, '.claude', 'skills');
+    await fs.symlink(path.join(home, 'skills'), linked, 'junction');
+    const service = new AgentPmService({
+      cwd: project,
+      env: { AGENTPM_HOME: home },
+    });
+    try {
+      await expect(
+        service.adopt(path.join(linked, 'used'), { yes: true }),
+      ).rejects.toThrow('already is the library copy');
+      expect(await fs.readFile(skill, 'utf8')).toBe('# used\n');
+    } finally {
+      service.close();
+    }
+  });
 });
