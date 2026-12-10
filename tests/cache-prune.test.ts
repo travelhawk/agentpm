@@ -648,6 +648,107 @@ describe('hidden folders inside skill folders', () => {
     },
     CI_TEST_TIMEOUT,
   );
+
+  test(
+    'push <name> run inside a skill folder ignores hidden copies',
+    async () => {
+      await seedHidden(fakeUserHome);
+      const claudeSkills = path.join(fakeUserHome, '.claude', 'skills');
+      const { service } = await makeService(claudeSkills);
+      try {
+        const result = await service.push({
+          target: 'https://example.invalid/skills.git',
+          path: 'helper',
+          dryRun: true,
+        });
+        expect(result.entries).toEqual(['skills/helper']);
+      } finally {
+        service.close();
+      }
+      const codex = await makeService(
+        path.join(fakeUserHome, '.codex', 'skills'),
+      );
+      try {
+        await expect(
+          codex.service.push({
+            target: 'https://example.invalid/skills.git',
+            path: 'imagegen',
+            dryRun: true,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        codex.service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'push of an explicit hidden path still works',
+    async () => {
+      const { service, projectDir } = await makeService();
+      await writeFile(
+        path.join(
+          projectDir,
+          '.agents',
+          'skills',
+          '.curated',
+          'foo',
+          'SKILL.md',
+        ),
+        skillMd('foo'),
+      );
+      try {
+        const plain = await service.push({
+          target: 'https://example.invalid/skills.git',
+          path: '.agents/skills/.curated/foo',
+          dryRun: true,
+        });
+        expect(plain.entries).toEqual(['skills/foo']);
+        await writeFile(
+          path.join(projectDir, '.agents', 'skills', 'visible', 'SKILL.md'),
+          skillMd('visible'),
+        );
+        const preserved = await service.push({
+          target: 'https://example.invalid/skills.git',
+          path: '.agents/skills/.curated/foo',
+          preserveLayout: true,
+          dryRun: true,
+        });
+        expect(preserved.entries).toEqual(['.agents/skills/.curated/foo']);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'adopt <name> does not adopt a copy in a hidden folder',
+    async () => {
+      const { service, projectDir } = await makeService();
+      await writeFile(
+        path.join(
+          projectDir,
+          '.claude',
+          'skills',
+          '.trash',
+          '1',
+          'helper',
+          'SKILL.md',
+        ),
+        skillMd('helper'),
+      );
+      try {
+        await expect(
+          service.adopt('helper', { agents: ['claude'], yes: true }),
+        ).rejects.toThrow(/Could not find a skill named "helper"/);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
 });
 
 // Keep the os import used: the fake home must be what os.homedir() reports.

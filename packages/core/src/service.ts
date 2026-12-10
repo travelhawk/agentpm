@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import {
   getAdapter,
   inspectRepository,
+  isInHiddenSkillFolder,
   listInstallableEntries,
   nativePluginRoot,
   nativeSkillRoot,
@@ -2140,7 +2141,6 @@ export class AgentPmService {
 
     const report = await inspectRepository(rootPath, rootPath, 'local', {
       nativeLayoutsOnly,
-      skipHiddenSkillFolders: true,
     });
     const entries = listInstallableEntries(report);
     const candidates = entries.map((entry) => {
@@ -2240,6 +2240,24 @@ export class AgentPmService {
     );
   }
 
+  /**
+   * Drops candidates found in a hidden folder inside a skill folder of `root`.
+   * Installs and library skills outside `root` are always kept.
+   */
+  private withoutHiddenWorkspaceCandidates(
+    candidates: PushCandidate[],
+    root: string,
+  ): PushCandidate[] {
+    return candidates.filter((candidate) => {
+      const relative = path.relative(root, candidate.sourcePath);
+      return (
+        relative.startsWith('..') ||
+        path.isAbsolute(relative) ||
+        !isInHiddenSkillFolder(relative, root)
+      );
+    });
+  }
+
   private assertNoPushDestinationCollisions(
     candidates: PushCandidate[],
     context: string,
@@ -2290,8 +2308,9 @@ export class AgentPmService {
       isPlainName(plainToken) &&
       !(await pathExists(path.resolve(this.cwd, plainToken)))
     ) {
-      const quickMatches = (
-        await this.discoverPushCandidates(this.cwd, preserveLayout, true)
+      const quickMatches = this.withoutHiddenWorkspaceCandidates(
+        await this.discoverPushCandidates(this.cwd, preserveLayout, true),
+        this.cwd,
       ).filter(
         (candidate) =>
           candidate.name === plainToken ||
@@ -2302,12 +2321,24 @@ export class AgentPmService {
       }
     }
 
-    const workspaceCandidates = await this.discoverPushCandidates(
+    // Hidden folders inside skill folders (`.trash`, Codex's `.system`) are
+    // not the user's skills. An explicit path still reaches them.
+    const scannedCandidates = await this.discoverPushCandidates(
       this.cwd,
       preserveLayout,
     );
+    const workspaceCandidates = this.withoutHiddenWorkspaceCandidates(
+      scannedCandidates,
+      this.cwd,
+    );
+    const explicitPath =
+      !all && token && normalizeCatalogSelector(token) !== '.'
+        ? path.resolve(this.cwd, normalizeCatalogSelector(token))
+        : null;
+    const tokenIsPath =
+      explicitPath !== null && (await pathExists(explicitPath));
 
-    if (workspaceCandidates.length === 0) {
+    if (workspaceCandidates.length === 0 && !tokenIsPath) {
       throw new AgentPmError(
         'No pushable skills or agents were detected in the current workspace.',
       );
@@ -2325,7 +2356,7 @@ export class AgentPmService {
     if (normalizedToken && normalizedToken !== '.') {
       const resolvedPath = path.resolve(this.cwd, normalizedToken);
       const pathMatches = (await pathExists(resolvedPath))
-        ? workspaceCandidates.filter((candidate) => {
+        ? scannedCandidates.filter((candidate) => {
             const candidateRoot = path.resolve(candidate.sourcePath);
             return (
               resolvedPath === candidateRoot ||
@@ -2357,13 +2388,19 @@ export class AgentPmService {
       }
 
       if (await pathExists(resolvedPath)) {
-        const directCandidates = await this.discoverPushCandidates(
+        const directCandidates = this.withoutHiddenWorkspaceCandidates(
+          await this.discoverPushCandidates(resolvedPath, preserveLayout),
           resolvedPath,
-          preserveLayout,
         );
         if (directCandidates.length > 0) {
           return directCandidates;
         }
+      }
+
+      if (workspaceCandidates.length === 0) {
+        throw new AgentPmError(
+          'No pushable skills or agents were detected in the current workspace.',
+        );
       }
 
       const available = workspaceCandidates

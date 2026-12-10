@@ -697,9 +697,22 @@ export interface InspectOptions {
   skipHiddenSkillFolders?: boolean | undefined;
 }
 
-/** True when a folder below a `skills` segment starts with a dot. */
-export function isInHiddenSkillFolder(relativePath: string): boolean {
-  const segments = toPosixPath(relativePath).split('/');
+/**
+ * True when a folder below a `skills` segment of `relativePath` starts with a
+ * dot. When the scan root itself is a `skills` folder, the path counts as
+ * starting below it. Only the relative part counts, so an explicitly chosen
+ * hidden root stays visible.
+ */
+export function isInHiddenSkillFolder(
+  relativePath: string,
+  rootPath?: string,
+): boolean {
+  const posix = toPosixPath(relativePath);
+  const segments = (
+    rootPath !== undefined && path.basename(rootPath) === 'skills'
+      ? `skills/${posix}`
+      : posix
+  ).split('/');
   const skillsIndex = segments.indexOf('skills');
   return (
     skillsIndex >= 0 &&
@@ -707,12 +720,15 @@ export function isInHiddenSkillFolder(relativePath: string): boolean {
   );
 }
 
-function withoutHiddenSkillFolders(groups: DetectedGroup[]): DetectedGroup[] {
+function withoutHiddenSkillFolders(
+  groups: DetectedGroup[],
+  rootPath: string,
+): DetectedGroup[] {
   return groups
     .map((group) => ({
       ...group,
       entries: group.entries.filter(
-        (entry) => !isInHiddenSkillFolder(entry.relativePath),
+        (entry) => !isInHiddenSkillFolder(entry.relativePath, rootPath),
       ),
     }))
     .filter((group) => group.entries.length > 0);
@@ -725,7 +741,9 @@ export async function inspectRepository(
   options: InspectOptions = {},
 ): Promise<InspectionReport> {
   const visible = (groups: DetectedGroup[]): DetectedGroup[] =>
-    options.skipHiddenSkillFolders ? withoutHiddenSkillFolders(groups) : groups;
+    options.skipHiddenSkillFolders
+      ? withoutHiddenSkillFolders(groups, repoPath)
+      : groups;
   if (options.nativeLayoutsOnly) {
     const groups = visible(
       (
