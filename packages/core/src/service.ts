@@ -2249,11 +2249,18 @@ export class AgentPmService {
     candidates: PushCandidate[],
     root: string,
   ): Promise<PushCandidate[]> {
-    return withoutHiddenFolders(
-      candidates,
+    // Installs and library skills live in AgentPM's home (library, cache).
+    const managed = candidates.filter((candidate) =>
+      isWithinDirectory(this.paths.homeDir, candidate.sourcePath),
+    );
+    const scanned = await withoutHiddenFolders(
+      candidates.filter((candidate) => !managed.includes(candidate)),
       (candidate) => candidate.sourcePath,
       root,
       this.env,
+    );
+    return candidates.filter(
+      (candidate) => managed.includes(candidate) || scanned.includes(candidate),
     );
   }
 

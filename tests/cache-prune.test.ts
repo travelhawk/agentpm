@@ -139,7 +139,7 @@ describe('push target cleanup', () => {
       try {
         await expect(
           service.push({ target: missingRemote, path: 'skill-a' }),
-        ).rejects.toThrow();
+        ).rejects.toThrow(/Git push fallback failed/);
         expect(
           (await listDir(reposDir)).filter((name) =>
             name.startsWith('push-target'),
@@ -627,7 +627,7 @@ describe('hidden folders inside skill folders', () => {
         expect(result.entries).toEqual(['skills/helper']);
         await expect(
           service.push({ target: TARGET, path: 'imagegen', dryRun: true }),
-        ).rejects.toThrow();
+        ).rejects.toThrow(/pushable/);
       } finally {
         service.close();
       }
@@ -661,7 +661,7 @@ describe('hidden folders inside skill folders', () => {
             path: 'imagegen',
             dryRun: true,
           }),
-        ).rejects.toThrow();
+        ).rejects.toThrow(/pushable/);
       } finally {
         codex.service.close();
       }
@@ -766,6 +766,61 @@ describe('hidden folders inside skill folders', () => {
         expect(
           await exists(path.join(homeDir, 'skills', 'beta', 'SKILL.md')),
         ).toBe(true);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'a nested git repository uses its own ignore rules',
+    async () => {
+      const outer = await makeTempDir('agentpm-prune-outer-');
+      const projectDir = path.join(outer, 'proj');
+      await fs.mkdir(projectDir, { recursive: true });
+      git(projectDir, 'init', '-q');
+      await writeFile(path.join(projectDir, '.gitignore'), '.trash/\n');
+      await seedHidden(projectDir);
+      const { service } = await makeService(outer);
+      try {
+        const result = await service.push({
+          target: TARGET,
+          path: 'helper',
+          dryRun: true,
+        });
+        expect(result.entries).toEqual(['skills/helper']);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'installed skills are kept even when the workspace ignores the AgentPM home',
+    async () => {
+      git(fakeUserHome, 'init', '-q');
+      await writeFile(path.join(fakeUserHome, '.gitignore'), '.agentpm/\n');
+      const service = new AgentPmService({
+        cwd: fakeUserHome,
+        env: { ...GIT_ENV, AGENTPM_HOME: path.join(fakeUserHome, '.agentpm') },
+      });
+      try {
+        const added = await service.addSource(
+          path.resolve('tests/fixtures/repos/nested-skills'),
+        );
+        await service.install([added.source.id], {
+          scope: 'global',
+          target: 'claude',
+          skills: ['.curated/openai-docs'],
+        });
+        const result = await service.push({
+          target: TARGET,
+          path: 'openai-docs',
+          dryRun: true,
+        });
+        expect(result.entries).toEqual(['skills/openai-docs']);
       } finally {
         service.close();
       }

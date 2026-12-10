@@ -59,18 +59,45 @@ function inHomeSkillFolder(folder: string): boolean {
   );
 }
 
-/** Paths (relative to `root`, posix) that git ignores. Empty outside git. */
-async function gitIgnored(
-  root: string,
-  relativePaths: string[],
+/**
+ * The folders git ignores. Each folder is checked by the git of its parent
+ * folder, so nested repositories and submodules use their own rules, and a
+ * folder outside any repository is never ignored.
+ */
+async function gitIgnoredFolders(
+  folders: string[],
   env: NodeJS.ProcessEnv,
 ): Promise<Set<string>> {
-  if (relativePaths.length === 0) {
-    return new Set();
+  const byParent = new Map<string, string[]>();
+  for (const folder of folders) {
+    const parent = path.dirname(folder);
+    byParent.set(parent, [...(byParent.get(parent) ?? []), folder]);
   }
+  const ignored = new Set<string>();
+  for (const [parent, children] of byParent) {
+    const names = await gitCheckIgnore(
+      parent,
+      children.map((child) => `${path.basename(child)}/`),
+      env,
+    );
+    for (const child of children) {
+      if (names.has(`${path.basename(child)}/`)) {
+        ignored.add(comparable(child));
+      }
+    }
+  }
+  return ignored;
+}
+
+/** Names (as given) that git ignores in `cwd`. Empty outside git. */
+async function gitCheckIgnore(
+  cwd: string,
+  names: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<Set<string>> {
   return new Promise((resolve) => {
     const child = spawn('git', ['check-ignore', '--stdin', '-z'], {
-      cwd: root,
+      cwd,
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
@@ -88,13 +115,14 @@ async function gitIgnored(
       );
     });
     child.stdin.on('error', () => {});
-    child.stdin.end(relativePaths.map((entry) => `${entry}\0`).join(''));
+    child.stdin.end(names.map((name) => `${name}\0`).join(''));
   });
 }
 
 /**
- * Drops the items whose folder `pathOf(item)` lies in a hidden folder below
- * `root` that is either inside a home skill folder or ignored by git.
+ * Drops the items whose folder `pathOf(item)` lies in a hidden folder inside
+ * a skill folder below `root` that is either in a home skill folder or
+ * ignored by git.
  */
 export async function withoutHiddenFolders<T>(
   items: T[],
@@ -109,20 +137,15 @@ export async function withoutHiddenFolders<T>(
   for (const hidden of hiddenByItem) {
     for (const folder of hidden) {
       if (!inHomeSkillFolder(folder)) {
-        toCheck.add(
-          `${path.relative(root, folder).split(path.sep).join('/')}/`,
-        );
+        toCheck.add(folder);
       }
     }
   }
-  const ignored = await gitIgnored(root, [...toCheck], env);
+  const ignored = await gitIgnoredFolders([...toCheck], env);
   return items.filter((_, index) =>
     hiddenByItem[index]!.every(
       (folder) =>
-        !inHomeSkillFolder(folder) &&
-        !ignored.has(
-          `${path.relative(root, folder).split(path.sep).join('/')}/`,
-        ),
+        !inHomeSkillFolder(folder) && !ignored.has(comparable(folder)),
     ),
   );
 }
