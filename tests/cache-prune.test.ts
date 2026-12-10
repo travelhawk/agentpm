@@ -580,12 +580,13 @@ describe('lookup by name does not scan the whole folder', () => {
 });
 
 describe('hidden folders inside skill folders', () => {
+  const TARGET = 'https://example.invalid/skills.git';
+
   async function seedHidden(root: string): Promise<void> {
     await writeFile(
       path.join(root, '.claude', 'skills', 'helper', 'SKILL.md'),
       skillMd('helper'),
     );
-    // A trash copy and tool-managed system skills are not the user's skills.
     await writeFile(
       path.join(
         root,
@@ -604,6 +605,14 @@ describe('hidden folders inside skill folders', () => {
     );
   }
 
+  async function makeGitProject(gitignore: string): Promise<string> {
+    const projectDir = await makeTempDir('agentpm-prune-git-project-');
+    git(projectDir, 'init', '-q');
+    await writeFile(path.join(projectDir, '.gitignore'), gitignore);
+    return projectDir;
+  }
+
+  // Home skill folders: no .gitignore applies, hidden subfolders are skipped.
   test(
     'push <name> from the user home ignores a hidden copy',
     async () => {
@@ -611,37 +620,14 @@ describe('hidden folders inside skill folders', () => {
       const { service } = await makeService(fakeUserHome);
       try {
         const result = await service.push({
-          target: 'https://example.invalid/skills.git',
-          path: 'helper',
-          dryRun: true,
-        });
-        expect(result.entries).toEqual(['skills/helper']);
-      } finally {
-        service.close();
-      }
-    },
-    CI_TEST_TIMEOUT,
-  );
-
-  test(
-    'push <name> from a project ignores a hidden copy and hidden system skills',
-    async () => {
-      const { service, projectDir } = await makeService();
-      await seedHidden(projectDir);
-      try {
-        const result = await service.push({
-          target: 'https://example.invalid/skills.git',
+          target: TARGET,
           path: 'helper',
           dryRun: true,
         });
         expect(result.entries).toEqual(['skills/helper']);
         await expect(
-          service.push({
-            target: 'https://example.invalid/skills.git',
-            path: 'imagegen',
-            dryRun: true,
-          }),
-        ).rejects.toThrow(/Could not find a pushable skill/);
+          service.push({ target: TARGET, path: 'imagegen', dryRun: true }),
+        ).rejects.toThrow();
       } finally {
         service.close();
       }
@@ -650,14 +636,14 @@ describe('hidden folders inside skill folders', () => {
   );
 
   test(
-    'push <name> run inside a skill folder ignores hidden copies',
+    'push <name> run inside a home skill folder ignores hidden copies',
     async () => {
       await seedHidden(fakeUserHome);
       const claudeSkills = path.join(fakeUserHome, '.claude', 'skills');
       const { service } = await makeService(claudeSkills);
       try {
         const result = await service.push({
-          target: 'https://example.invalid/skills.git',
+          target: TARGET,
           path: 'helper',
           dryRun: true,
         });
@@ -671,7 +657,7 @@ describe('hidden folders inside skill folders', () => {
       try {
         await expect(
           codex.service.push({
-            target: 'https://example.invalid/skills.git',
+            target: TARGET,
             path: 'imagegen',
             dryRun: true,
           }),
@@ -683,39 +669,27 @@ describe('hidden folders inside skill folders', () => {
     CI_TEST_TIMEOUT,
   );
 
+  // Git projects: a hidden folder is skipped only when git ignores it.
   test(
-    'push of an explicit hidden path still works',
+    'push <name> in a git project skips a git-ignored hidden copy',
     async () => {
-      const { service, projectDir } = await makeService();
-      await writeFile(
-        path.join(
-          projectDir,
-          '.agents',
-          'skills',
-          '.curated',
-          'foo',
-          'SKILL.md',
-        ),
-        skillMd('foo'),
-      );
+      const projectDir = await makeGitProject('.trash/\n');
+      await seedHidden(projectDir);
+      const { service } = await makeService(projectDir);
       try {
-        const plain = await service.push({
-          target: 'https://example.invalid/skills.git',
-          path: '.agents/skills/.curated/foo',
+        const result = await service.push({
+          target: TARGET,
+          path: 'helper',
           dryRun: true,
         });
-        expect(plain.entries).toEqual(['skills/foo']);
-        await writeFile(
-          path.join(projectDir, '.agents', 'skills', 'visible', 'SKILL.md'),
-          skillMd('visible'),
-        );
-        const preserved = await service.push({
-          target: 'https://example.invalid/skills.git',
-          path: '.agents/skills/.curated/foo',
-          preserveLayout: true,
+        expect(result.entries).toEqual(['skills/helper']);
+        // Not ignored, so it is found.
+        const system = await service.push({
+          target: TARGET,
+          path: 'imagegen',
           dryRun: true,
         });
-        expect(preserved.entries).toEqual(['.agents/skills/.curated/foo']);
+        expect(system.entries).toEqual(['skills/imagegen']);
       } finally {
         service.close();
       }
@@ -724,9 +698,49 @@ describe('hidden folders inside skill folders', () => {
   );
 
   test(
-    'adopt <name> does not adopt a copy in a hidden folder',
+    'push <name> in a git project finds skills in hidden folders git does not ignore',
     async () => {
-      const { service, projectDir } = await makeService();
+      const projectDir = await makeGitProject('node_modules/\n');
+      await writeFile(
+        path.join(projectDir, '.skills', 'alpha', 'SKILL.md'),
+        skillMd('alpha'),
+      );
+      await writeFile(
+        path.join(projectDir, 'skills', '.curated', 'beta', 'SKILL.md'),
+        skillMd('beta'),
+      );
+      await writeFile(
+        path.join(
+          projectDir,
+          '.agents',
+          'skills',
+          '.team',
+          'gamma',
+          'SKILL.md',
+        ),
+        skillMd('gamma'),
+      );
+      const { service } = await makeService(projectDir);
+      try {
+        for (const name of ['alpha', 'beta', 'gamma']) {
+          const result = await service.push({
+            target: TARGET,
+            path: name,
+            dryRun: true,
+          });
+          expect(result.entries).toEqual([`skills/${name}`]);
+        }
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'adopt <name> in a git project skips a git-ignored hidden copy and finds a non-ignored one',
+    async () => {
+      const projectDir = await makeGitProject('.trash/\n');
       await writeFile(
         path.join(
           projectDir,
@@ -739,10 +753,60 @@ describe('hidden folders inside skill folders', () => {
         ),
         skillMd('helper'),
       );
+      await writeFile(
+        path.join(projectDir, 'skills', '.curated', 'beta', 'SKILL.md'),
+        skillMd('beta'),
+      );
+      const { service, homeDir } = await makeService(projectDir);
       try {
         await expect(
           service.adopt('helper', { agents: ['claude'], yes: true }),
         ).rejects.toThrow(/Could not find a skill named "helper"/);
+        await service.adopt('beta', { agents: ['claude'], yes: true });
+        expect(
+          await exists(path.join(homeDir, 'skills', 'beta', 'SKILL.md')),
+        ).toBe(true);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'push of an explicit hidden path still works',
+    async () => {
+      const projectDir = await makeGitProject('.curated/\n');
+      await writeFile(
+        path.join(
+          projectDir,
+          '.agents',
+          'skills',
+          '.curated',
+          'foo',
+          'SKILL.md',
+        ),
+        skillMd('foo'),
+      );
+      const { service } = await makeService(projectDir);
+      try {
+        const plain = await service.push({
+          target: TARGET,
+          path: '.agents/skills/.curated/foo',
+          dryRun: true,
+        });
+        expect(plain.entries).toEqual(['skills/foo']);
+        await writeFile(
+          path.join(projectDir, '.agents', 'skills', 'visible', 'SKILL.md'),
+          skillMd('visible'),
+        );
+        const preserved = await service.push({
+          target: TARGET,
+          path: '.agents/skills/.curated/foo',
+          preserveLayout: true,
+          dryRun: true,
+        });
+        expect(preserved.entries).toEqual(['.agents/skills/.curated/foo']);
       } finally {
         service.close();
       }

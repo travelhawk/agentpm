@@ -9,7 +9,6 @@ import { promisify } from 'node:util';
 import {
   getAdapter,
   inspectRepository,
-  isInHiddenSkillFolder,
   listInstallableEntries,
   nativePluginRoot,
   nativeSkillRoot,
@@ -165,6 +164,7 @@ import {
 } from './install-targets.js';
 import { canPrompt } from './prompt-guard.js';
 import { planCachePrune } from './cache-prune.js';
+import { withoutHiddenFolders } from './hidden-folders.js';
 import {
   catalogEntriesFromRemotePlugins,
   isMarketplacePluginEntry,
@@ -2241,21 +2241,20 @@ export class AgentPmService {
   }
 
   /**
-   * Drops candidates found in a hidden folder inside a skill folder of `root`.
-   * Installs and library skills outside `root` are always kept.
+   * Drops candidates in a hidden folder below `root` that git ignores, or
+   * that lies in a home skill folder (`.trash`, Codex's `.system`). Installs
+   * and library skills outside `root` are always kept.
    */
-  private withoutHiddenWorkspaceCandidates(
+  private async withoutHiddenWorkspaceCandidates(
     candidates: PushCandidate[],
     root: string,
-  ): PushCandidate[] {
-    return candidates.filter((candidate) => {
-      const relative = path.relative(root, candidate.sourcePath);
-      return (
-        relative.startsWith('..') ||
-        path.isAbsolute(relative) ||
-        !isInHiddenSkillFolder(relative, root)
-      );
-    });
+  ): Promise<PushCandidate[]> {
+    return withoutHiddenFolders(
+      candidates,
+      (candidate) => candidate.sourcePath,
+      root,
+      this.env,
+    );
   }
 
   private assertNoPushDestinationCollisions(
@@ -2308,9 +2307,11 @@ export class AgentPmService {
       isPlainName(plainToken) &&
       !(await pathExists(path.resolve(this.cwd, plainToken)))
     ) {
-      const quickMatches = this.withoutHiddenWorkspaceCandidates(
-        await this.discoverPushCandidates(this.cwd, preserveLayout, true),
-        this.cwd,
+      const quickMatches = (
+        await this.withoutHiddenWorkspaceCandidates(
+          await this.discoverPushCandidates(this.cwd, preserveLayout, true),
+          this.cwd,
+        )
       ).filter(
         (candidate) =>
           candidate.name === plainToken ||
@@ -2327,7 +2328,7 @@ export class AgentPmService {
       this.cwd,
       preserveLayout,
     );
-    const workspaceCandidates = this.withoutHiddenWorkspaceCandidates(
+    const workspaceCandidates = await this.withoutHiddenWorkspaceCandidates(
       scannedCandidates,
       this.cwd,
     );
@@ -2388,7 +2389,7 @@ export class AgentPmService {
       }
 
       if (await pathExists(resolvedPath)) {
-        const directCandidates = this.withoutHiddenWorkspaceCandidates(
+        const directCandidates = await this.withoutHiddenWorkspaceCandidates(
           await this.discoverPushCandidates(resolvedPath, preserveLayout),
           resolvedPath,
         );
@@ -3258,12 +3259,18 @@ export class AgentPmService {
     }
     let scanMatch: DetectedEntry | undefined;
     if (!(resolvedStat?.isDirectory() || resolvedStat?.isSymbolicLink())) {
-      const report = await inspectRepository(this.cwd, this.cwd, 'local', {
-        skipHiddenSkillFolders: true,
-      });
-      scanMatch = listInstallableEntries(report).find(
-        (entry) => entry.name === token,
-      );
+      const report = await inspectRepository(this.cwd, this.cwd, 'local');
+      const cwd = this.cwd;
+      scanMatch = (
+        await withoutHiddenFolders(
+          listInstallableEntries(report).filter(
+            (entry) => entry.name === token,
+          ),
+          (entry) => path.join(cwd, entry.relativePath),
+          cwd,
+          this.env,
+        )
+      )[0];
       if (!scanMatch && plainName && !cwdIsHome) {
         const known = await this.findKnownSkillFolder(token, 'global');
         if (known) {
