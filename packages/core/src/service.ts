@@ -5569,11 +5569,12 @@ export class AgentPmService {
     await removeManagedLink(install.targetPath);
     this.db.removeInstall(install.id);
 
-    if (
+    const purged = Boolean(
       options.purge &&
-      install.cacheKey &&
-      this.db.countInstallsForCacheKey(install.cacheKey) === 0
-    ) {
+        install.cacheKey &&
+        this.db.countInstallsForCacheKey(install.cacheKey) === 0,
+    );
+    if (purged && install.cacheKey) {
       await fs.rm(this.cacheBasePath(install.cacheKey), {
         recursive: true,
         force: true,
@@ -5591,7 +5592,7 @@ export class AgentPmService {
       install.scopeRoot,
       ...otherScopeRoots,
     ]);
-    if (!options.purge && install.cacheKey) {
+    if (!purged && install.cacheKey) {
       await this.pruneCache(new Set([install.cacheKey]));
     }
     return library ? { ...install, library } : install;
