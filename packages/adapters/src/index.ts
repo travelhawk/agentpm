@@ -688,6 +688,34 @@ export interface InspectOptions {
    * home.
    */
   nativeLayoutsOnly?: boolean | undefined;
+  /**
+   * Ignore entries in a hidden folder inside a `skills` folder, such as
+   * `.claude/skills/.trash/...` or Codex's own `.codex/skills/.system/...`.
+   * For scans of a workspace, not of a source: skill collections like
+   * openai/skills keep real skills in `skills/.curated/`.
+   */
+  skipHiddenSkillFolders?: boolean | undefined;
+}
+
+/** True when a folder below a `skills` segment starts with a dot. */
+export function isInHiddenSkillFolder(relativePath: string): boolean {
+  const segments = toPosixPath(relativePath).split('/');
+  const skillsIndex = segments.indexOf('skills');
+  return (
+    skillsIndex >= 0 &&
+    segments.slice(skillsIndex + 1).some((segment) => segment.startsWith('.'))
+  );
+}
+
+function withoutHiddenSkillFolders(groups: DetectedGroup[]): DetectedGroup[] {
+  return groups
+    .map((group) => ({
+      ...group,
+      entries: group.entries.filter(
+        (entry) => !isInHiddenSkillFolder(entry.relativePath),
+      ),
+    }))
+    .filter((group) => group.entries.length > 0);
 }
 
 export async function inspectRepository(
@@ -696,14 +724,18 @@ export async function inspectRepository(
   sourceKind: SourceKind,
   options: InspectOptions = {},
 ): Promise<InspectionReport> {
+  const visible = (groups: DetectedGroup[]): DetectedGroup[] =>
+    options.skipHiddenSkillFolders ? withoutHiddenSkillFolders(groups) : groups;
   if (options.nativeLayoutsOnly) {
-    const groups = (
-      await Promise.all(
-        LAYOUTS.filter((layout) => layout.relativeRoot !== '').map((layout) =>
-          detectGroupsForLayout(repoPath, layout),
-        ),
-      )
-    ).flat();
+    const groups = visible(
+      (
+        await Promise.all(
+          LAYOUTS.filter((layout) => layout.relativeRoot !== '').map(
+            (layout) => detectGroupsForLayout(repoPath, layout),
+          ),
+        )
+      ).flat(),
+    );
     const report: InspectionReport = {
       locator,
       sourceKind,
@@ -722,9 +754,11 @@ export async function inspectRepository(
     return report;
   }
 
-  const groups = (
-    await Promise.all(ADAPTERS.map((adapter) => adapter.detect(repoPath)))
-  ).flat();
+  const groups = visible(
+    (
+      await Promise.all(ADAPTERS.map((adapter) => adapter.detect(repoPath)))
+    ).flat(),
+  );
 
   const scripts = (await detectInstallScripts(repoPath)).sort((left, right) =>
     left.relativePath.localeCompare(right.relativePath),

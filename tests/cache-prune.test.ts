@@ -579,6 +579,77 @@ describe('lookup by name does not scan the whole folder', () => {
   );
 });
 
+describe('hidden folders inside skill folders', () => {
+  async function seedHidden(root: string): Promise<void> {
+    await writeFile(
+      path.join(root, '.claude', 'skills', 'helper', 'SKILL.md'),
+      skillMd('helper'),
+    );
+    // A trash copy and tool-managed system skills are not the user's skills.
+    await writeFile(
+      path.join(
+        root,
+        '.claude',
+        'skills',
+        '.trash',
+        '123-abc',
+        'helper',
+        'SKILL.md',
+      ),
+      skillMd('helper', 'old'),
+    );
+    await writeFile(
+      path.join(root, '.codex', 'skills', '.system', 'imagegen', 'SKILL.md'),
+      skillMd('imagegen'),
+    );
+  }
+
+  test(
+    'push <name> from the user home ignores a hidden copy',
+    async () => {
+      await seedHidden(fakeUserHome);
+      const { service } = await makeService(fakeUserHome);
+      try {
+        const result = await service.push({
+          target: 'https://example.invalid/skills.git',
+          path: 'helper',
+          dryRun: true,
+        });
+        expect(result.entries).toEqual(['skills/helper']);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
+    'push <name> from a project ignores a hidden copy and hidden system skills',
+    async () => {
+      const { service, projectDir } = await makeService();
+      await seedHidden(projectDir);
+      try {
+        const result = await service.push({
+          target: 'https://example.invalid/skills.git',
+          path: 'helper',
+          dryRun: true,
+        });
+        expect(result.entries).toEqual(['skills/helper']);
+        await expect(
+          service.push({
+            target: 'https://example.invalid/skills.git',
+            path: 'imagegen',
+            dryRun: true,
+          }),
+        ).rejects.toThrow(/Could not find a pushable skill/);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+});
+
 // Keep the os import used: the fake home must be what os.homedir() reports.
 test('fake user home is active', () => {
   expect(os.homedir()).toBe(fakeUserHome);

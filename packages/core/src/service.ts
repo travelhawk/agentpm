@@ -2140,6 +2140,7 @@ export class AgentPmService {
 
     const report = await inspectRepository(rootPath, rootPath, 'local', {
       nativeLayoutsOnly,
+      skipHiddenSkillFolders: true,
     });
     const entries = listInstallableEntries(report);
     const candidates = entries.map((entry) => {
@@ -3220,7 +3221,9 @@ export class AgentPmService {
     }
     let scanMatch: DetectedEntry | undefined;
     if (!(resolvedStat?.isDirectory() || resolvedStat?.isSymbolicLink())) {
-      const report = await inspectRepository(this.cwd, this.cwd, 'local');
+      const report = await inspectRepository(this.cwd, this.cwd, 'local', {
+        skipHiddenSkillFolders: true,
+      });
       scanMatch = listInstallableEntries(report).find(
         (entry) => entry.name === token,
       );
