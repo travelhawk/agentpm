@@ -163,6 +163,7 @@ import {
   selectEntriesForTargets,
 } from './install-targets.js';
 import { canPrompt } from './prompt-guard.js';
+import { planCachePrune } from './cache-prune.js';
 import {
   catalogEntriesFromRemotePlugins,
   isMarketplacePluginEntry,
@@ -349,6 +350,26 @@ function matchesCatalogEntryTarget(
   return matchesCatalogEntryTargets(
     entry,
     Array.isArray(target) ? target : target ? [target] : [],
+  );
+}
+
+// Agent skill folders a skill name is looked up in before scanning a folder.
+const KNOWN_SKILL_FOLDERS = [
+  '.claude/skills',
+  '.agents/skills',
+  '.codex/skills',
+  '.codex.cloud/skills',
+];
+
+/** A single folder name, not a path. */
+function isPlainName(token: string): boolean {
+  return (
+    token.length > 0 &&
+    token !== '.' &&
+    token !== '..' &&
+    !token.includes('/') &&
+    !token.includes('\\') &&
+    !path.isAbsolute(token)
   );
 }
 
@@ -665,6 +686,17 @@ export class AgentPmService {
     }
 
     this.db.deleteSource(source.id);
+    await this.pruneCache(
+      new Set([
+        ...dependents
+          .map((install) => install.cacheKey)
+          .filter((key): key is string => Boolean(key)),
+        ...this.db
+          .listCacheRepos()
+          .filter((record) => record.sourceId === source.id)
+          .map((record) => record.cacheKey),
+      ]),
+    );
     return { ...result, removed: true };
   }
 
@@ -1454,62 +1486,60 @@ export class AgentPmService {
       await this.syncPluginMarketplace(scopeRoot, adapter);
     }
 
+    // The previous revisions stay in the cache until nothing uses them.
+    await this.pruneCache(
+      new Set(
+        previews
+          .filter((preview) => preview.changed)
+          .map((preview) => preview.install.cacheKey)
+          .filter((key): key is string => Boolean(key)),
+      ),
+    );
+
     return previews;
   }
 
   async cleanCache(options: CacheCleanOptions = {}): Promise<CacheCleanResult> {
     await this.initialize();
     await ensureDir(this.paths.cacheDir);
-    const installedCacheKeys = new Set(
-      this.db
-        .listInstalls()
-        .map((install) => install.cacheKey)
-        .filter((cacheKey): cacheKey is string => Boolean(cacheKey)),
+    const removedPaths = await this.pruneCache(
+      undefined,
+      Boolean(options.dryRun),
     );
-    const removedPaths: string[] = [];
-
-    for (const cacheRepo of this.db.listCacheRepos()) {
-      if (installedCacheKeys.has(cacheRepo.cacheKey)) {
-        continue;
-      }
-      if (cacheRepo.metadata.role === 'push-target') {
-        continue;
-      }
-      if (!options.dryRun) {
-        await fs.rm(cacheRepo.basePath, { recursive: true, force: true });
-        this.db.deleteCacheRepo(cacheRepo.cacheKey);
-      }
-      removedPaths.push(cacheRepo.basePath);
-    }
-
-    const reposDir = path.join(this.paths.cacheDir, 'repos');
-    const repoEntries = await fs
-      .readdir(reposDir, { withFileTypes: true })
-      .catch(() => []);
-    const knownPaths = new Set(
-      this.db
-        .listCacheRepos()
-        .map((cacheRepo) => path.resolve(cacheRepo.basePath)),
-    );
-    for (const entry of repoEntries) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const entryPath = path.join(reposDir, entry.name);
-      if (knownPaths.has(path.resolve(entryPath))) {
-        continue;
-      }
-      if (!options.dryRun) {
-        await fs.rm(entryPath, { recursive: true, force: true });
-      }
-      removedPaths.push(entryPath);
-    }
-
     return {
       removedEntries: removedPaths.length,
       removedPaths,
       dryRun: Boolean(options.dryRun),
     };
+  }
+
+  /**
+   * Removes cache folders and revisions that no install, source or agent link
+   * uses. `onlyCacheKeys` limits it to the caches an operation just touched.
+   */
+  private async pruneCache(
+    onlyCacheKeys: Set<string> | undefined,
+    dryRun = false,
+  ): Promise<string[]> {
+    if (onlyCacheKeys && onlyCacheKeys.size === 0) {
+      return [];
+    }
+    const plan = await planCachePrune({
+      reposDir: path.join(this.paths.cacheDir, 'repos'),
+      cacheRepos: this.db.listCacheRepos(),
+      installs: this.db.listInstalls(),
+      sourceIds: new Set(this.db.listSources().map((source) => source.id)),
+      onlyCacheKeys,
+    });
+    if (!dryRun) {
+      for (const removedPath of plan.removePaths) {
+        await fs.rm(removedPath, { recursive: true, force: true });
+      }
+      for (const cacheKey of plan.removeRecords) {
+        this.db.deleteCacheRepo(cacheKey);
+      }
+    }
+    return plan.removePaths;
   }
 
   async removeInstall(
@@ -2064,6 +2094,7 @@ export class AgentPmService {
   private async discoverPushCandidates(
     rootPath: string,
     preserveLayout = false,
+    nativeLayoutsOnly = false,
   ): Promise<PushCandidate[]> {
     // Canonical push normalizes skills to `skills/<name>` so remote
     // repositories stay tidy and can be pulled into any agent. `preserveLayout`
@@ -2078,7 +2109,9 @@ export class AgentPmService {
         ? toPosixPath(path.posix.join('skills', name))
         : toPosixPath(nativePath);
 
-    const report = await inspectRepository(rootPath, rootPath, 'local');
+    const report = await inspectRepository(rootPath, rootPath, 'local', {
+      nativeLayoutsOnly,
+    });
     const entries = listInstallableEntries(report);
     const candidates = entries.map((entry) => {
       return {
@@ -2216,6 +2249,28 @@ export class AgentPmService {
     all = false,
     preserveLayout = false,
   ): Promise<PushCandidate[]> {
+    // A plain name usually names a skill in an agent skill folder or the
+    // library. Look there first: the full scan is slow in a large folder such
+    // as the user home.
+    const plainToken = token ? normalizeCatalogSelector(token) : '';
+    if (
+      !all &&
+      plainToken &&
+      isPlainName(plainToken) &&
+      !(await pathExists(path.resolve(this.cwd, plainToken)))
+    ) {
+      const quickMatches = (
+        await this.discoverPushCandidates(this.cwd, preserveLayout, true)
+      ).filter(
+        (candidate) =>
+          candidate.name === plainToken ||
+          path.basename(candidate.destinationRelativePath) === plainToken,
+      );
+      if (quickMatches.length > 0) {
+        return this.choosePushCandidates(quickMatches, plainToken);
+      }
+    }
+
     const workspaceCandidates = await this.discoverPushCandidates(
       this.cwd,
       preserveLayout,
@@ -2367,9 +2422,11 @@ export class AgentPmService {
         entries: pushedEntries,
       };
     }
+    let cleanup: (() => Promise<void>) | undefined;
     try {
-      const { repoPath: releasePath } =
-        await this.preparePushTargetRepository(locator);
+      const prepared = await this.preparePushTargetRepository(locator);
+      cleanup = prepared.cleanup;
+      const releasePath = prepared.repoPath;
 
       this.reportStatus(
         `Copying ${entries.length === 1 ? entries[0]!.name : `${entries.length} selected entries`} into the target repository...`,
@@ -2439,22 +2496,6 @@ export class AgentPmService {
         },
       );
 
-      const cacheKey = makeId('push-target', locator);
-      this.db.saveCacheRepo({
-        cacheKey,
-        sourceId: null,
-        locator,
-        kind: 'git',
-        basePath: path.dirname(releasePath),
-        currentRevision: revision,
-        isGit: true,
-        layoutSignature: null,
-        metadata: {
-          role: 'push-target',
-        },
-        updatedAt: nowIso(),
-      });
-
       return {
         success: true,
         targetLocator: locator,
@@ -2466,51 +2507,38 @@ export class AgentPmService {
       throw new AgentPmError(
         `Git push fallback failed: ${error instanceof Error ? error.message : String(error)}`,
       );
+    } finally {
+      await cleanup?.();
     }
   }
 
+  /**
+   * Clones the push/pull target into a fresh folder below the cache. The
+   * caller must run `cleanup` when done, also on error: the clone is only
+   * needed for this one command. A folder left by a crash is removed by
+   * `agentpm cache clean`.
+   */
   private async preparePushTargetRepository(
     locator: string,
-  ): Promise<{ repoPath: string; cacheKey: string }> {
-    const cacheKey = makeId('push-target', locator);
-    const cacheBasePath = this.cacheBasePath(cacheKey);
-    const repoPath = path.join(cacheBasePath, 'worktree');
-    const gitDir = path.join(repoPath, '.git');
-    const transportLocator = await this.toGitTransportLocator(locator);
-
-    if (!(await pathExists(gitDir))) {
-      await fs
-        .rm(cacheBasePath, { recursive: true, force: true })
-        .catch(() => {});
-      await ensureDir(cacheBasePath);
-      this.reportStatus(
-        'Cloning the target repository into the local cache...',
-      );
+  ): Promise<{ repoPath: string; cleanup: () => Promise<void> }> {
+    const reposDir = path.join(this.paths.cacheDir, 'repos');
+    await ensureDir(reposDir);
+    const basePath = await fs.mkdtemp(path.join(reposDir, 'push-target_'));
+    const cleanup = async (): Promise<void> => {
+      await fs.rm(basePath, { recursive: true, force: true }).catch(() => {});
+    };
+    const repoPath = path.join(basePath, 'worktree');
+    try {
+      const transportLocator = await this.toGitTransportLocator(locator);
+      this.reportStatus('Cloning the target repository...');
       await runGitCommand(['clone', '--quiet', transportLocator, repoPath], {
         env: this.env,
       });
-      return { repoPath, cacheKey };
+    } catch (error) {
+      await cleanup();
+      throw error;
     }
-
-    this.reportStatus('Refreshing the cached target repository...');
-    await runGitCommand(['reset', '--hard', '--quiet', 'HEAD'], {
-      cwd: repoPath,
-      env: this.env,
-    }).catch(() => {});
-    await runGitCommand(['clean', '-fd'], {
-      cwd: repoPath,
-      env: this.env,
-    }).catch(() => {});
-    await runGitCommand(['fetch', '--quiet', 'origin', '--prune'], {
-      cwd: repoPath,
-      env: this.env,
-    }).catch(() => {});
-    await runGitCommand(['pull', '--ff-only', '--quiet'], {
-      cwd: repoPath,
-      env: this.env,
-    }).catch(() => {});
-
-    return { repoPath, cacheKey };
+    return { repoPath, cleanup };
   }
 
   // --- Canonical skill library: pull and adopt ---------------------------
@@ -2536,6 +2564,27 @@ export class AgentPmService {
       createdAt: now,
       updatedAt: now,
     });
+  }
+
+  /**
+   * Where a skill named `name` lives without scanning: the agent skill folders
+   * of the workspace, then those of the user home, then the skill library.
+   */
+  private async findKnownSkillFolder(name: string): Promise<string | null> {
+    const workspace = path.resolve(this.cwd);
+    const roots = [...new Set([workspace, path.resolve(os.homedir())])];
+    const candidates = roots.flatMap((root) => [
+      ...KNOWN_SKILL_FOLDERS.map((folder) => path.join(root, folder, name)),
+      ...(root === workspace ? [path.join(root, 'skills', name)] : []),
+    ]);
+    candidates.push(path.join(this.paths.skillsLibraryDir, name));
+    for (const candidate of candidates) {
+      const stats = await fs.lstat(candidate).catch(() => null);
+      if (stats?.isDirectory() || stats?.isSymbolicLink()) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   private inferKindFromNativePath(nativePath: string): EntryKind {
@@ -2923,6 +2972,20 @@ export class AgentPmService {
   }
 
   async pull(options: PullOptions = {}): Promise<PullResult> {
+    const cleanups: Array<() => Promise<void>> = [];
+    try {
+      return await this.pullWithCleanup(options, cleanups);
+    } finally {
+      for (const cleanup of cleanups) {
+        await cleanup();
+      }
+    }
+  }
+
+  private async pullWithCleanup(
+    options: PullOptions,
+    cleanups: Array<() => Promise<void>>,
+  ): Promise<PullResult> {
     await this.initialize();
     const loadedConfig = await loadProjectConfig(this.cwd);
     const target = await this.resolvePushTarget(options.target, loadedConfig, '--from');
@@ -2937,7 +3000,10 @@ export class AgentPmService {
     const warnings: string[] = [];
 
     this.reportStatus('Fetching the canonical skills repository...');
-    const { repoPath } = await this.preparePushTargetRepository(target.locator);
+    const { repoPath, cleanup } = await this.preparePushTargetRepository(
+      target.locator,
+    );
+    cleanups.push(cleanup);
     const revision =
       (
         await runGitCommand(['rev-parse', 'HEAD'], {
@@ -3094,7 +3160,16 @@ export class AgentPmService {
     let originAdapter: AdapterId | null;
     let scopeRoot: string;
 
-    const resolvedStat = await fs.lstat(resolvedPath).catch(() => null);
+    let resolvedStat = await fs.lstat(resolvedPath).catch(() => null);
+    if (!resolvedStat && isPlainName(token)) {
+      // A name is looked up in the agent skill folders and the library first.
+      // Scanning the whole folder is slow in a large one such as the user home.
+      const known = await this.findKnownSkillFolder(token);
+      if (known) {
+        resolvedPath = known;
+        resolvedStat = await fs.lstat(known).catch(() => null);
+      }
+    }
     if (resolvedStat?.isDirectory() || resolvedStat?.isSymbolicLink()) {
       name = path.basename(resolvedPath);
       contentPath = resolvedPath;
@@ -5445,6 +5520,8 @@ export class AgentPmService {
         force: true,
       });
       this.db.deleteCacheRepo(install.cacheKey);
+    } else if (install.cacheKey) {
+      await this.pruneCache(new Set([install.cacheKey]));
     }
 
     // If this was a plugin install, refresh its agent's managed marketplace.

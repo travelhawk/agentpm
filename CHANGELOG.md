@@ -12,6 +12,10 @@ This repo uses a simple release workflow:
 
 ### Fixed
 
+- `agentpm push` and `agentpm pull` no longer leave a `push-target_*` checkout in `~/.agentpm/cache/repos` after each run. The clone is temporary and is deleted when the command ends, also on error.
+- The cache no longer grows without end. `agentpm remove`, `agentpm source remove` and `agentpm update` drop cache checkouts that nothing uses any more. `agentpm cache clean` (new alias `cache prune`, with `--dry-run`) also removes old revisions, empty cache folders and leftover push checkouts. It keeps everything an install, a source or a link in `~/.claude/skills`, `~/.agents/skills` or `~/.codex/skills` points to.
+- `agentpm adopt <name>` and `agentpm push <name>` look in the agent skill folders and the skill library first instead of scanning the whole current folder. Run from the user home they are fast again, and a folder that cannot be read (for example `AppData\Local\ElevatedDiagnostics`) no longer fails the command.
+
 - `agentpm remove` no longer leaves the skill library folder behind. Removing the last install of a library skill backs the folder up to `~/.agentpm/backups/` and deletes it. While another install still uses it, the folder stays and the output lists the users. `agentpm doctor` reports folders that are already orphaned, and `agentpm doctor --fix` removes them after a backup.
 
 ## [0.12.0] - 2026-12-02

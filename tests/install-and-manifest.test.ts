@@ -1065,6 +1065,8 @@ describe('install and manifest flows', () => {
       const service = new AgentPmService({
         cwd: projectDir,
         env: {
+          // Never the real ~/.agentpm: the push would leave its files there.
+          AGENTPM_HOME: await makeTempDir('agentpm-home-'),
           GIT_AUTHOR_NAME: 'AgentPM Tests',
           GIT_AUTHOR_EMAIL: 'tests@example.com',
           GIT_COMMITTER_NAME: 'AgentPM Tests',
@@ -1126,6 +1128,8 @@ describe('install and manifest flows', () => {
       const service = new AgentPmService({
         cwd: projectDir,
         env: {
+          // Never the real ~/.agentpm: the push would leave its files there.
+          AGENTPM_HOME: await makeTempDir('agentpm-home-'),
           GIT_AUTHOR_NAME: 'AgentPM Tests',
           GIT_AUTHOR_EMAIL: 'tests@example.com',
           GIT_COMMITTER_NAME: 'AgentPM Tests',
@@ -1178,7 +1182,7 @@ describe('install and manifest flows', () => {
   );
 
   test(
-    'push reuses the cached target repository across repeated pushes',
+    'repeated pushes each start from the current target and leave no checkout behind',
     async () => {
       const projectDir = await makeTempDir('agentpm-push-project-');
       const remoteDir = await makeTempDir('agentpm-push-remote-');
@@ -1197,6 +1201,8 @@ describe('install and manifest flows', () => {
       const service = new AgentPmService({
         cwd: projectDir,
         env: {
+          // Never the real ~/.agentpm: the push would leave its files there.
+          AGENTPM_HOME: await makeTempDir('agentpm-home-'),
           GIT_AUTHOR_NAME: 'AgentPM Tests',
           GIT_AUTHOR_EMAIL: 'tests@example.com',
           GIT_COMMITTER_NAME: 'AgentPM Tests',
@@ -1212,13 +1218,6 @@ describe('install and manifest flows', () => {
           message: 'Initial push',
         });
 
-        const pushTargetCache = service.db
-          .listCacheRepos()
-          .find((repo) => repo.metadata.role === 'push-target');
-        expect(pushTargetCache).toBeTruthy();
-        const cachedRepoPath = path.join(pushTargetCache!.basePath, 'worktree');
-        const firstStat = await fs.stat(cachedRepoPath);
-
         await writeFile(
           path.join(projectDir, '.agents', 'skills', 'skill-a', 'SKILL.md'),
           '# version two\n',
@@ -1230,8 +1229,11 @@ describe('install and manifest flows', () => {
           message: 'Second push',
         });
 
-        const secondStat = await fs.stat(cachedRepoPath);
-        expect(secondStat.ino).toBe(firstStat.ino);
+        expect(
+          service.db
+            .listCacheRepos()
+            .filter((repo) => repo.metadata.role === 'push-target'),
+        ).toEqual([]);
 
         git(remoteDir, 'clone', remoteRepo, verifyDir);
         expect(

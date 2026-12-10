@@ -52,11 +52,38 @@ export async function listChildDirectories(rootPath: string): Promise<string[]> 
   return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
 }
 
-export async function walkFiles(rootPath: string): Promise<string[]> {
+const UNREADABLE_CODES = new Set(['EPERM', 'EACCES', 'ENOENT', 'ENOTDIR', 'ELOOP']);
+
+export interface WalkOptions {
+  /**
+   * Skip folders below the root that cannot be read (no permission, removed
+   * while walking). Only for discovery scans: a copy or a content signature
+   * must never silently miss files.
+   */
+  skipUnreadable?: boolean | undefined;
+}
+
+export async function walkFiles(
+  rootPath: string,
+  options: WalkOptions = {},
+): Promise<string[]> {
   const files: string[] = [];
 
   async function visit(currentPath: string): Promise<void> {
-    const entries = await fs.readdir(currentPath, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await fs.readdir(currentPath, { withFileTypes: true });
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (
+        options.skipUnreadable &&
+        currentPath !== rootPath &&
+        UNREADABLE_CODES.has(code)
+      ) {
+        return;
+      }
+      throw error;
+    }
     for (const entry of entries) {
       if (IGNORED_NAMES.has(entry.name)) {
         continue;

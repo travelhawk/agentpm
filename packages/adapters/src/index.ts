@@ -302,7 +302,7 @@ async function detectPluginGroups(
   if (!marker) {
     return [];
   }
-  const files = await walkFiles(rootPath);
+  const files = await walkFiles(rootPath, { skipUnreadable: true });
   return detectPluginGroupsForMarker(rootPath, files, marker);
 }
 
@@ -358,7 +358,7 @@ async function detectGroupsForLayout(
     return [];
   }
 
-  const files = await walkFiles(absoluteRoot);
+  const files = await walkFiles(absoluteRoot, { skipUnreadable: true });
   const entryDirectories = findEntryDirectories(files, layout, absoluteRoot);
 
   // Fallback: if no SKILL.md/README.md markers found in subdirectories,
@@ -680,11 +680,48 @@ function calculateTrust(
   };
 }
 
+export interface InspectOptions {
+  /**
+   * Look only in the native skill and agent folders (`.claude/skills`,
+   * `skills/`, ...). Skips the deep scan of the whole tree, plugin manifests
+   * and install scripts, so it stays fast in a large folder such as the user
+   * home.
+   */
+  nativeLayoutsOnly?: boolean | undefined;
+}
+
 export async function inspectRepository(
   repoPath: string,
   locator: string,
   sourceKind: SourceKind,
+  options: InspectOptions = {},
 ): Promise<InspectionReport> {
+  if (options.nativeLayoutsOnly) {
+    const groups = (
+      await Promise.all(
+        LAYOUTS.filter((layout) => layout.relativeRoot !== '').map((layout) =>
+          detectGroupsForLayout(repoPath, layout),
+        ),
+      )
+    ).flat();
+    const report: InspectionReport = {
+      locator,
+      sourceKind,
+      resolvedPath: repoPath,
+      groups,
+      scripts: [],
+      compatibleAdapters: [],
+      installable: groups.some((group) => group.entries.length > 0),
+      trust: calculateTrust(locator, sourceKind, []),
+      warnings: [],
+      layoutSignature: buildLayoutSignature(groups, []),
+    };
+    report.compatibleAdapters = ADAPTERS.map((adapter) =>
+      adapter.scoreCompatibility(report),
+    ).sort((left, right) => right.score - left.score);
+    return report;
+  }
+
   const groups = (
     await Promise.all(ADAPTERS.map((adapter) => adapter.detect(repoPath)))
   ).flat();
@@ -805,7 +842,7 @@ export function findDetectedEntry(
 export async function detectInstallScripts(
   rootPath: string,
 ): Promise<DetectedScript[]> {
-  const files = await walkFiles(rootPath);
+  const files = await walkFiles(rootPath, { skipUnreadable: true });
   return files
     .filter((filePath) =>
       SCRIPT_PATTERNS.some((pattern) => pattern.test(path.basename(filePath))),
