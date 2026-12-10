@@ -361,6 +361,14 @@ const KNOWN_SKILL_FOLDERS = [
   '.codex.cloud/skills',
 ];
 
+function isSamePath(left: string, right: string): boolean {
+  const normalize = (value: string) =>
+    process.platform === 'win32'
+      ? path.resolve(value).toLowerCase()
+      : path.resolve(value);
+  return normalize(left) === normalize(right);
+}
+
 /** A single folder name, not a path. */
 function isPlainName(token: string): boolean {
   return (
@@ -1516,11 +1524,15 @@ export class AgentPmService {
   /**
    * Removes cache folders and revisions that no install, source or agent link
    * uses. `onlyCacheKeys` limits it to the caches an operation just touched.
+   * That automatic prune is best effort: a folder that cannot be deleted (in
+   * use, no permission) stays for the next `cache clean`, and the command
+   * that already did its work does not fail.
    */
   private async pruneCache(
     onlyCacheKeys: Set<string> | undefined,
     dryRun = false,
   ): Promise<string[]> {
+    const bestEffort = onlyCacheKeys !== undefined;
     if (onlyCacheKeys && onlyCacheKeys.size === 0) {
       return [];
     }
@@ -1531,15 +1543,32 @@ export class AgentPmService {
       sourceIds: new Set(this.db.listSources().map((source) => source.id)),
       onlyCacheKeys,
     });
-    if (!dryRun) {
-      for (const removedPath of plan.removePaths) {
+    if (dryRun) {
+      return plan.removePaths;
+    }
+    const removed: string[] = [];
+    const failed: string[] = [];
+    for (const removedPath of plan.removePaths) {
+      try {
         await fs.rm(removedPath, { recursive: true, force: true });
+        removed.push(removedPath);
+      } catch (error) {
+        if (!bestEffort) {
+          throw error;
+        }
+        failed.push(path.resolve(removedPath));
       }
-      for (const cacheKey of plan.removeRecords) {
+    }
+    for (const cacheKey of plan.removeRecords) {
+      const basePath = this.db.getCacheRepo(cacheKey)?.basePath;
+      const keptFolder =
+        basePath !== undefined &&
+        failed.some((folder) => isWithinDirectory(basePath, folder));
+      if (!keptFolder) {
         this.db.deleteCacheRepo(cacheKey);
       }
     }
-    return plan.removePaths;
+    return removed;
   }
 
   async removeInstall(
@@ -2249,12 +2278,13 @@ export class AgentPmService {
     all = false,
     preserveLayout = false,
   ): Promise<PushCandidate[]> {
-    // A plain name usually names a skill in an agent skill folder or the
-    // library. Look there first: the full scan is slow in a large folder such
-    // as the user home.
+    // In the user home a plain name usually names a skill in an agent skill
+    // folder or the library. Look there first: the full scan of the home is
+    // slow. In a project the full scan runs, so no copy is missed.
     const plainToken = token ? normalizeCatalogSelector(token) : '';
     if (
       !all &&
+      isSamePath(this.cwd, os.homedir()) &&
       plainToken &&
       isPlainName(plainToken) &&
       !(await pathExists(path.resolve(this.cwd, plainToken)))
@@ -2567,17 +2597,29 @@ export class AgentPmService {
   }
 
   /**
-   * Where a skill named `name` lives without scanning: the agent skill folders
-   * of the workspace, then those of the user home, then the skill library.
+   * Where a skill named `name` lives without scanning. `workspace`: the agent
+   * skill folders and `skills/` of the current folder. `global`: the agent
+   * skill folders of the user home, then the skill library.
    */
-  private async findKnownSkillFolder(name: string): Promise<string | null> {
+  private async findKnownSkillFolder(
+    name: string,
+    where: 'workspace' | 'global',
+  ): Promise<string | null> {
     const workspace = path.resolve(this.cwd);
-    const roots = [...new Set([workspace, path.resolve(os.homedir())])];
-    const candidates = roots.flatMap((root) => [
-      ...KNOWN_SKILL_FOLDERS.map((folder) => path.join(root, folder, name)),
-      ...(root === workspace ? [path.join(root, 'skills', name)] : []),
-    ]);
-    candidates.push(path.join(this.paths.skillsLibraryDir, name));
+    const candidates =
+      where === 'workspace'
+        ? [
+            ...KNOWN_SKILL_FOLDERS.map((folder) =>
+              path.join(workspace, folder, name),
+            ),
+            path.join(workspace, 'skills', name),
+          ]
+        : [
+            ...KNOWN_SKILL_FOLDERS.map((folder) =>
+              path.join(os.homedir(), folder, name),
+            ),
+            path.join(this.paths.skillsLibraryDir, name),
+          ];
     for (const candidate of candidates) {
       const stats = await fs.lstat(candidate).catch(() => null);
       if (stats?.isDirectory() || stats?.isSymbolicLink()) {
@@ -3161,13 +3203,33 @@ export class AgentPmService {
     let scopeRoot: string;
 
     let resolvedStat = await fs.lstat(resolvedPath).catch(() => null);
-    if (!resolvedStat && isPlainName(token)) {
-      // A name is looked up in the agent skill folders and the library first.
-      // Scanning the whole folder is slow in a large one such as the user home.
-      const known = await this.findKnownSkillFolder(token);
+    const plainName = !resolvedStat && isPlainName(token);
+    const cwdIsHome = isSamePath(this.cwd, os.homedir());
+    // A name is looked up in the agent skill folders first. In the user home
+    // the whole-folder scan is slow, so the home folders and the library come
+    // before it there; in a project the scan of the project comes first.
+    for (const where of ['workspace', 'global'] as const) {
+      if (!plainName || resolvedStat || (where === 'global' && !cwdIsHome)) {
+        continue;
+      }
+      const known = await this.findKnownSkillFolder(token, where);
       if (known) {
         resolvedPath = known;
         resolvedStat = await fs.lstat(known).catch(() => null);
+      }
+    }
+    let scanMatch: DetectedEntry | undefined;
+    if (!(resolvedStat?.isDirectory() || resolvedStat?.isSymbolicLink())) {
+      const report = await inspectRepository(this.cwd, this.cwd, 'local');
+      scanMatch = listInstallableEntries(report).find(
+        (entry) => entry.name === token,
+      );
+      if (!scanMatch && plainName && !cwdIsHome) {
+        const known = await this.findKnownSkillFolder(token, 'global');
+        if (known) {
+          resolvedPath = known;
+          resolvedStat = await fs.lstat(known).catch(() => null);
+        }
       }
     }
     if (resolvedStat?.isDirectory() || resolvedStat?.isSymbolicLink()) {
@@ -3177,10 +3239,7 @@ export class AgentPmService {
       originAdapter = native.adapter;
       scopeRoot = native.scopeRoot;
     } else {
-      const report = await inspectRepository(this.cwd, this.cwd, 'local');
-      const match = listInstallableEntries(report).find(
-        (entry) => entry.name === token,
-      );
+      const match = scanMatch;
       if (!match) {
         throw new AgentPmError(
           `Could not find a skill named "${token}" in ${this.cwd}. Pass a path to the skill directory instead.`,
@@ -5520,8 +5579,6 @@ export class AgentPmService {
         force: true,
       });
       this.db.deleteCacheRepo(install.cacheKey);
-    } else if (install.cacheKey) {
-      await this.pruneCache(new Set([install.cacheKey]));
     }
 
     // If this was a plugin install, refresh its agent's managed marketplace.
@@ -5534,6 +5591,9 @@ export class AgentPmService {
       install.scopeRoot,
       ...otherScopeRoots,
     ]);
+    if (!options.purge && install.cacheKey) {
+      await this.pruneCache(new Set([install.cacheKey]));
+    }
     return library ? { ...install, library } : install;
   }
 

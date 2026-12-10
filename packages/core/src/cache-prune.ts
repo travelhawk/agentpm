@@ -101,6 +101,13 @@ async function protectedPaths(
   return result;
 }
 
+const RUNNING_PUSH_GRACE_MS = 60 * 60 * 1000;
+
+async function isRecent(folder: string): Promise<boolean> {
+  const stats = await fs.stat(folder).catch(() => null);
+  return stats !== null && Date.now() - stats.mtimeMs < RUNNING_PUSH_GRACE_MS;
+}
+
 async function childDirectories(folder: string): Promise<string[]> {
   const entries = await fs
     .readdir(folder, { withFileTypes: true })
@@ -180,6 +187,11 @@ export async function planCachePrune(
     const record = recordsByPath.get(comparable(folder));
     const isPushTarget = path.basename(folder).startsWith(PUSH_TARGET_PREFIX);
     if (isPushTarget && input.onlyCacheKeys) {
+      continue;
+    }
+    // A young push checkout may belong to a push or pull that still runs.
+    if (isPushTarget && (await isRecent(folder))) {
+      handled.add(comparable(folder));
       continue;
     }
     await pruneFolder(folder, record);

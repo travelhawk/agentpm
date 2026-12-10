@@ -175,6 +175,15 @@ describe('cache clean', () => {
         // Leftovers of older runs.
         const stalePush = path.join(reposDir, 'push-target_dead', 'worktree');
         await writeFile(path.join(stalePush, 'README.md'), 'old\n');
+        const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+        await fs.utimes(
+          path.join(reposDir, 'push-target_dead'),
+          twoHoursAgo,
+          twoHoursAgo,
+        );
+        // A young one may belong to a push that still runs.
+        const runningPush = path.join(reposDir, 'push-target_live');
+        await writeFile(path.join(runningPush, 'worktree', 'README.md'), 'x');
         const emptyCache = path.join(reposDir, 'cache_0000000000');
         await fs.mkdir(emptyCache, { recursive: true });
         const oldRevision = path.join(cacheDir, 'r', 'aaaaaaaaaaaa');
@@ -228,6 +237,7 @@ describe('cache clean', () => {
           expect(await exists(removed)).toBe(false);
         }
         expect(await exists(liveRevision)).toBe(true);
+        expect(await exists(runningPush)).toBe(true);
         expect(await exists(linkedCache)).toBe(true);
         expect(
           await fs.readFile(
@@ -388,14 +398,62 @@ describe('cache follows removals and updates', () => {
   );
 });
 
+describe('automatic prune is best effort', () => {
+  test(
+    'remove still succeeds when a cache folder cannot be deleted',
+    async () => {
+      const repoDir = await makeSkillRepo();
+      const { service } = await makeService();
+      try {
+        await service.addSource(pathToFileURL(repoDir).href);
+        const [install] = await service.install(['alpha'], {
+          scope: 'project',
+          target: 'generic',
+        });
+        const basePath = service.db.getCacheRepo(install!.cacheKey!)!.basePath;
+        const busy = path.join(basePath, 'r', 'aaaaaaaaaaaa');
+        await writeFile(path.join(busy, 'SKILL.md'), 'old');
+        const realRm = fs.rm.bind(fs);
+        vi.spyOn(fs, 'rm').mockImplementation(((
+          target: string,
+          ...rest: unknown[]
+        ) => {
+          if (path.resolve(String(target)) === path.resolve(busy)) {
+            const error = new Error(
+              'EBUSY: resource busy',
+            ) as NodeJS.ErrnoException;
+            error.code = 'EBUSY';
+            return Promise.reject(error);
+          }
+          return (realRm as (...args: unknown[]) => Promise<void>)(
+            target,
+            ...rest,
+          );
+        }) as typeof fs.rm);
+
+        await service.removeInstall('alpha');
+
+        expect(service.db.listInstallsByName('alpha')).toEqual([]);
+        expect(await exists(busy)).toBe(true);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+});
+
 describe('lookup by name does not scan the whole folder', () => {
-  function lockDirectory(locked: string): void {
+  // Returns the locked paths a scan tried to read.
+  function lockDirectory(locked: string): string[] {
+    const touched: string[] = [];
     const realReaddir = fs.readdir.bind(fs);
     vi.spyOn(fs, 'readdir').mockImplementation(((
       target: string,
       ...rest: unknown[]
     ) => {
       if (path.resolve(String(target)).startsWith(locked)) {
+        touched.push(String(target));
         const error = new Error(
           `EPERM: operation not permitted, scandir '${String(target)}'`,
         ) as NodeJS.ErrnoException;
@@ -407,6 +465,7 @@ describe('lookup by name does not scan the whole folder', () => {
         ...rest,
       );
     }) as typeof fs.readdir);
+    return touched;
   }
 
   test(
@@ -417,7 +476,7 @@ describe('lookup by name does not scan the whole folder', () => {
       await writeFile(path.join(origin, 'SKILL.md'), skillMd('helper'));
       const locked = path.join(fakeUserHome, 'AppData', 'Locked');
       await fs.mkdir(locked, { recursive: true });
-      lockDirectory(locked);
+      const touched = lockDirectory(locked);
       try {
         const result = await service.adopt('helper', {
           agents: ['claude'],
@@ -428,6 +487,7 @@ describe('lookup by name does not scan the whole folder', () => {
           await exists(path.join(homeDir, 'skills', 'helper', 'SKILL.md')),
         ).toBe(true);
         expect((await fs.lstat(origin)).isSymbolicLink()).toBe(true);
+        expect(touched).toEqual([]);
       } finally {
         service.close();
       }
@@ -463,6 +523,36 @@ describe('lookup by name does not scan the whole folder', () => {
   );
 
   test(
+    'adopt <name> in a project prefers the project copy over one in the user home',
+    async () => {
+      const { service, homeDir, projectDir } = await makeService();
+      const projectCopy = path.join(projectDir, 'tools', 'deep', 'helper');
+      await writeFile(
+        path.join(projectCopy, 'SKILL.md'),
+        skillMd('helper', 'project'),
+      );
+      const homeCopy = path.join(fakeUserHome, '.claude', 'skills', 'helper');
+      await writeFile(
+        path.join(homeCopy, 'SKILL.md'),
+        skillMd('helper', 'home'),
+      );
+      try {
+        await service.adopt('helper', { agents: ['claude'], yes: true });
+        expect(
+          await fs.readFile(
+            path.join(homeDir, 'skills', 'helper', 'SKILL.md'),
+            'utf8',
+          ),
+        ).toContain('project');
+        expect((await fs.lstat(homeCopy)).isSymbolicLink()).toBe(false);
+      } finally {
+        service.close();
+      }
+    },
+    CI_TEST_TIMEOUT,
+  );
+
+  test(
     'push <name> --dry-run finds an agent skill without scanning the whole folder',
     async () => {
       const { service } = await makeService(fakeUserHome);
@@ -472,7 +562,7 @@ describe('lookup by name does not scan the whole folder', () => {
       );
       const locked = path.join(fakeUserHome, 'AppData', 'Locked');
       await fs.mkdir(locked, { recursive: true });
-      lockDirectory(locked);
+      const touched = lockDirectory(locked);
       try {
         const result = await service.push({
           target: 'https://example.invalid/skills.git',
@@ -480,6 +570,7 @@ describe('lookup by name does not scan the whole folder', () => {
           dryRun: true,
         });
         expect(result.entries).toEqual(['skills/helper']);
+        expect(touched).toEqual([]);
       } finally {
         service.close();
       }
