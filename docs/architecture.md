@@ -75,7 +75,7 @@ Public no-key discovery and import is available separately, but only when `AGENT
 
 `agentpm source add` stores a local index for the source. `agentpm refresh` rebuilds indexes for all configured sources, or for selected source ids and locators. `agentpm update --refresh` runs the same refresh step before checking installed skills for updates.
 
-Git repository materialization is stored under the AgentPM cache directory in `cache/repos/`. `agentpm cache clean` removes unused repository cache roots and stale cache records without deleting source records or catalog entries, so search remains available after cleanup.
+Git repository materialization is stored under the AgentPM cache directory in `cache/repos/`. `agentpm cache clean` (alias `cache prune`, `--dry-run` previews) removes cache folders and per-revision checkouts (`r/<revision>`) that no install record, source or link in `~/.claude/skills`, `~/.agents/skills` or `~/.codex/skills` uses, plus empty folders and leftover `push-target_*` checkouts. It never deletes source records or catalog entries, so search remains available after cleanup. `remove`, `source remove` and `update` run the same prune for the caches they touched. `push` and `pull` clone the target into a temporary `push-target_*` folder and delete it when done.
 
 ## Diagnostics
 

@@ -608,17 +608,17 @@ function printCacheCleanResult(
 ): void {
   if (result.removedEntries === 0) {
     console.log(
-      `\n${symbols.success} Cache is already clean. Active install caches and the searchable source index were preserved.\n`,
+      `\n${symbols.success} Cache is already clean. Everything an install, source or agent link uses was kept.\n`,
     );
     return;
   }
 
   section(result.dryRun ? 'Cache Clean Preview' : 'Cache Clean');
   console.log(
-    `  ${symbols.success} ${result.dryRun ? 'Would remove' : 'Removed'} ${style.bold(result.removedEntries.toString())} unused Git checkout cache item(s).`,
+    `  ${symbols.success} ${result.dryRun ? 'Would remove' : 'Removed'} ${style.bold(result.removedEntries.toString())} unused cache folder(s).`,
   );
   console.log(
-    `  ${symbols.bullet} Preserved active install caches and the searchable source index.`,
+    `  ${symbols.bullet} Kept everything an install, source or agent link uses, and the search index.`,
   );
   for (const removedPath of result.removedPaths) {
     console.log(`    ${style.gray('-')} ${removedPath}`);
@@ -1838,8 +1838,9 @@ const cacheCmd = addExamples(
 const cacheCleanCmd = addExamples(
   cacheCmd
     .command('clean')
+    .alias('prune')
     .description(
-      'Remove unused Git checkout caches while preserving active installs and the search index',
+      'Remove cache folders and revisions that no install, source or agent skill link uses, plus leftover push checkouts',
     )
     .option('--dry-run', 'Show unused cache paths without deleting them'),
   ['agentpm cache clean --dry-run', 'agentpm cache clean --json', 'agentpm cache clean'],
